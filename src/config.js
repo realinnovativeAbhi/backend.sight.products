@@ -72,7 +72,7 @@ export function loadBackendConfig() {
       process.env.BACKEND_MEDIA_DIR || path.join(backendDir, "..", "media")
     ),
     postgres: {
-      connectionString: process.env.DATABASE_URL || "",
+      connectionString: process.env.DB_URL || "",
       host: process.env.POSTGRES_HOST || "",
       port: Number(process.env.POSTGRES_PORT || 5432),
       user: process.env.POSTGRES_USER || "",
