@@ -13,6 +13,7 @@ export function issueCloudAccessToken({
   requestedClasses,
   cameraCount,
   containerId,
+  intrusionRules,
   secret,
   ttlSeconds,
 }) {
@@ -28,6 +29,7 @@ export function issueCloudAccessToken({
     classes: requestedClasses,
     camera_count: cameraCount,
     container_id: containerId,
+    intrusion_rules: intrusionRules,
     iat: now,
     exp: now + ttlSeconds,
   });
