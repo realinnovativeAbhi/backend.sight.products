@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import pg from "pg";
-import { THIRTY_DAYS_MS } from "./config.js";
+import { DEFAULT_SERVICE_CATALOG, THIRTY_DAYS_MS } from "./config.js";
 import { normalizeMac, parseJsonSafe } from "./inMemoryStore.js";
 
 const { Pool } = pg;
@@ -117,6 +117,10 @@ export class PostgresStore {
         mac_address VARCHAR(32) NOT NULL,
         selected_classes JSONB NOT NULL,
         desired_classes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        price_snapshot JSONB NOT NULL DEFAULT '[]'::jsonb,
+        pending_price_snapshot JSONB,
+        camera_count INT,
+        pending_camera_count INT,
         amount_paise INT NOT NULL DEFAULT 0,
         currency VARCHAR(16) NOT NULL DEFAULT 'INR',
         status VARCHAR(32) NOT NULL DEFAULT 'pending',
@@ -149,6 +153,10 @@ export class PostgresStore {
         raw_payload JSONB,
         kind VARCHAR(32) NOT NULL DEFAULT 'subscription_payment',
         subscription_change_id VARCHAR(36),
+        refund_status VARCHAR(24) NOT NULL DEFAULT 'none',
+        refund_started_at TIMESTAMPTZ,
+        razorpay_refund_id VARCHAR(128),
+        refund_error TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       )`,
       `CREATE TABLE IF NOT EXISTS recurring_plans (
@@ -167,6 +175,8 @@ export class PostgresStore {
         new_subscription_id VARCHAR(128) NOT NULL UNIQUE,
         new_plan_id VARCHAR(128) NOT NULL,
         desired_classes JSONB NOT NULL,
+        pricing_snapshot JSONB NOT NULL DEFAULT '[]'::jsonb,
+        camera_count INT NOT NULL DEFAULT 1,
         added_classes JSONB NOT NULL DEFAULT '[]'::jsonb,
         removed_classes JSONB NOT NULL DEFAULT '[]'::jsonb,
         proration_amount_paise INT NOT NULL DEFAULT 0,
@@ -276,6 +286,8 @@ export class PostgresStore {
         name VARCHAR(255) NOT NULL,
         base_url VARCHAR(500) NOT NULL UNIQUE,
         camera_capacity INT NOT NULL,
+        supported_classes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        reported_classes JSONB NOT NULL DEFAULT '[]'::jsonb,
         enabled BOOLEAN NOT NULL DEFAULT TRUE,
         health_status VARCHAR(32) NOT NULL DEFAULT 'unknown',
         last_health_check TIMESTAMPTZ,
@@ -287,8 +299,32 @@ export class PostgresStore {
         mac_address VARCHAR(32) NOT NULL,
         container_id VARCHAR(36) NOT NULL REFERENCES cloud_containers(id) ON DELETE RESTRICT,
         camera_count INT NOT NULL,
+        classes JSONB NOT NULL DEFAULT '[]'::jsonb,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        PRIMARY KEY (user_id, mac_address)
+        PRIMARY KEY (user_id, mac_address, container_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS service_catalog (
+        service_id VARCHAR(100) PRIMARY KEY,
+        display_name VARCHAR(150) NOT NULL,
+        inference_class VARCHAR(100) NOT NULL,
+        monthly_price_paise INT NOT NULL CHECK (monthly_price_paise >= 0),
+        currency VARCHAR(16) NOT NULL DEFAULT 'INR',
+        enabled_for_new BOOLEAN NOT NULL DEFAULT TRUE,
+        catalog_version INT NOT NULL DEFAULT 1,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE IF NOT EXISTS cloud_capacity_reservations (
+        change_id VARCHAR(36) NOT NULL REFERENCES subscription_changes(id) ON DELETE CASCADE,
+        user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        mac_address VARCHAR(32) NOT NULL,
+        container_id VARCHAR(36) NOT NULL REFERENCES cloud_containers(id) ON DELETE RESTRICT,
+        classes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        camera_count INT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'pending',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (change_id, container_id)
       )`,
     ];
     for (const statement of schema) {
@@ -343,6 +379,10 @@ export class PostgresStore {
       ["devices", "status", "VARCHAR(32) NOT NULL DEFAULT 'offline'"],
       ["devices", "last_seen_at", "TIMESTAMPTZ"],
       ["subscriptions", "desired_classes", "JSONB NOT NULL DEFAULT '[]'::jsonb"],
+      ["subscriptions", "price_snapshot", "JSONB NOT NULL DEFAULT '[]'::jsonb"],
+      ["subscriptions", "pending_price_snapshot", "JSONB"],
+      ["subscriptions", "camera_count", "INT"],
+      ["subscriptions", "pending_camera_count", "INT"],
       ["subscriptions", "razorpay_subscription_id", "VARCHAR(128)"],
       ["subscriptions", "razorpay_plan_id", "VARCHAR(128)"],
       ["subscriptions", "pending_subscription_id", "VARCHAR(128)"],
@@ -354,13 +394,64 @@ export class PostgresStore {
       ["user_notifications", "dedupe_key", "VARCHAR(255)"],
       ["push_delivery_outbox", "account_user_id", "VARCHAR(36)"],
       ["payments", "subscription_change_id", "VARCHAR(36)"],
+      ["payments", "refund_status", "VARCHAR(24) NOT NULL DEFAULT 'none'"],
+      ["payments", "refund_started_at", "TIMESTAMPTZ"],
+      ["payments", "razorpay_refund_id", "VARCHAR(128)"],
+      ["payments", "refund_error", "TEXT"],
       ["recurring_plans", "key_id", "VARCHAR(128) NOT NULL DEFAULT ''"],
       ["subscription_changes", "monthly_amount_paise", "INT NOT NULL DEFAULT 0"],
       ["subscription_changes", "initial_purchase", "BOOLEAN NOT NULL DEFAULT FALSE"],
+      ["subscription_changes", "pricing_snapshot", "JSONB NOT NULL DEFAULT '[]'::jsonb"],
+      ["subscription_changes", "camera_count", "INT NOT NULL DEFAULT 1"],
+      ["cloud_containers", "supported_classes", "JSONB NOT NULL DEFAULT '[]'::jsonb"],
+      ["cloud_containers", "reported_classes", "JSONB NOT NULL DEFAULT '[]'::jsonb"],
+      ["cloud_container_assignments", "classes", "JSONB NOT NULL DEFAULT '[]'::jsonb"],
     ];
     for (const [table, column, definition] of migrations) {
       await this.pool.query(
         `ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${column}" ${definition}`
+      );
+    }
+    await this.pool.query(`
+      DO $$
+      DECLARE primary_columns TEXT[];
+      BEGIN
+        SELECT array_agg(attribute.attname::TEXT ORDER BY key_column.ordinality)
+        INTO primary_columns
+        FROM pg_constraint constraint_row
+        JOIN unnest(constraint_row.conkey) WITH ORDINALITY AS key_column(attnum, ordinality)
+          ON TRUE
+        JOIN pg_attribute attribute
+          ON attribute.attrelid = constraint_row.conrelid
+         AND attribute.attnum = key_column.attnum
+        WHERE constraint_row.conrelid = 'cloud_container_assignments'::regclass
+          AND constraint_row.contype = 'p';
+
+        IF primary_columns = ARRAY['user_id', 'mac_address']::TEXT[] THEN
+          ALTER TABLE cloud_container_assignments
+            DROP CONSTRAINT cloud_container_assignments_pkey;
+          ALTER TABLE cloud_container_assignments
+            ADD CONSTRAINT cloud_container_assignments_pkey
+            PRIMARY KEY (user_id, mac_address, container_id);
+        END IF;
+      END $$;
+    `);
+    for (const service of DEFAULT_SERVICE_CATALOG) {
+      await this.pool.query(
+        `INSERT INTO service_catalog (
+          service_id, display_name, inference_class, monthly_price_paise,
+          currency, enabled_for_new, catalog_version
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (service_id) DO NOTHING`,
+        [
+          service.service_id,
+          service.display_name,
+          service.inference_class,
+          service.monthly_price_paise,
+          service.currency,
+          service.enabled_for_new,
+          service.catalog_version,
+        ]
       );
     }
     await this.pool.query(
@@ -415,6 +506,8 @@ export class PostgresStore {
       "device_rules",
       "cloud_containers",
       "cloud_container_assignments",
+      "service_catalog",
+      "cloud_capacity_reservations",
     ];
     const { rows } = await this.pool.query(
       `SELECT table_name FROM information_schema.tables
@@ -425,6 +518,58 @@ export class PostgresStore {
     const missingTables = expectedTables.filter((table) => !presentTables.has(table));
     if (missingTables.length > 0) {
       throw new Error(`PostgreSQL schema initialization is missing tables: ${missingTables.join(", ")}`);
+    }
+  }
+
+  async listServiceCatalog() {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM service_catalog ORDER BY display_name, service_id"
+    );
+    return rows;
+  }
+
+  async upsertServiceCatalog(service) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows: existingRows } = await client.query(
+        "SELECT inference_class FROM service_catalog WHERE service_id = $1 FOR UPDATE",
+        [service.service_id]
+      );
+      if (existingRows[0] && existingRows[0].inference_class !== service.inference_class) {
+        throw new Error("An existing service's inference class is immutable; create a new service ID");
+      }
+      const { rows } = await client.query(
+        `INSERT INTO service_catalog (
+          service_id, display_name, inference_class, monthly_price_paise,
+          currency, enabled_for_new
+        ) VALUES ($1, $2, $3, $4, 'INR', $5)
+        ON CONFLICT (service_id) DO UPDATE SET
+          display_name = EXCLUDED.display_name,
+          monthly_price_paise = EXCLUDED.monthly_price_paise,
+          enabled_for_new = EXCLUDED.enabled_for_new,
+          catalog_version = service_catalog.catalog_version +
+            CASE WHEN service_catalog.display_name IS DISTINCT FROM EXCLUDED.display_name
+              OR service_catalog.monthly_price_paise IS DISTINCT FROM EXCLUDED.monthly_price_paise
+              OR service_catalog.enabled_for_new IS DISTINCT FROM EXCLUDED.enabled_for_new
+            THEN 1 ELSE 0 END,
+          updated_at = CURRENT_TIMESTAMP
+        RETURNING *`,
+        [
+          service.service_id,
+          service.display_name,
+          service.inference_class,
+          service.monthly_price_paise,
+          service.enabled_for_new,
+        ]
+      );
+      await client.query("COMMIT");
+      return rows[0];
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
     }
   }
 
@@ -763,6 +908,8 @@ export class PostgresStore {
     newSubscriptionId,
     newPlanId,
     desiredClasses,
+    pricingSnapshot = [],
+    cameraCount = 1,
     addedClasses,
     removedClasses,
     prorationAmountPaise,
@@ -780,40 +927,48 @@ export class PostgresStore {
       await client.query(
         `INSERT INTO subscription_changes (
           id, user_id, mac_address, previous_subscription_id, new_subscription_id,
-          new_plan_id, desired_classes, added_classes, removed_classes,
+          new_plan_id, desired_classes, pricing_snapshot, camera_count, added_classes, removed_classes,
           proration_amount_paise, monthly_amount_paise, proration_order_id,
           initial_purchase, effective_at, proration_status
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb,
-          $10, $11, $12, $13, $14, $15)`,
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10::jsonb,
+          $11::jsonb, $12, $13, $14, $15, $16, $17)`,
         [
           id, userId, normMac, previousSubscriptionId, newSubscriptionId, newPlanId,
-          JSON.stringify(desiredClasses), JSON.stringify(addedClasses),
-          JSON.stringify(removedClasses), prorationAmountPaise, monthlyAmountPaise,
-          prorationOrderId, initialPurchase, effectiveAt,
+          JSON.stringify(desiredClasses), JSON.stringify(pricingSnapshot),
+          cameraCount,
+          JSON.stringify(addedClasses), JSON.stringify(removedClasses),
+          prorationAmountPaise, monthlyAmountPaise, prorationOrderId,
+          initialPurchase, effectiveAt,
           prorationOrderId ? "created" : "not_required",
         ]
       );
       await client.query(
         `INSERT INTO subscriptions (
-          user_id, mac_address, selected_classes, desired_classes, amount_paise,
+          user_id, mac_address, selected_classes, desired_classes, pending_price_snapshot,
+          pending_camera_count, amount_paise,
           currency, status, pending_subscription_id, pending_plan_id, pending_classes,
           mandate_status, period_started_at, expires_at
-         ) VALUES ($1, $2, '[]'::jsonb, $3::jsonb, $4, 'INR', 'pending', $5, $6, $3::jsonb,
-          'authorization_pending', CURRENT_TIMESTAMP, $7)
+         ) VALUES ($1, $2, '[]'::jsonb, $3::jsonb, $4::jsonb, $5, $6, 'INR', 'pending', $7, $8, $3::jsonb,
+          'authorization_pending', CURRENT_TIMESTAMP, $9)
          ON CONFLICT (user_id, mac_address) DO UPDATE SET
           desired_classes = EXCLUDED.desired_classes,
-          pending_subscription_id = CASE WHEN $8 THEN subscriptions.pending_subscription_id
+          pending_price_snapshot = CASE WHEN $10 THEN subscriptions.pending_price_snapshot
+            ELSE EXCLUDED.pending_price_snapshot END,
+          pending_camera_count = CASE WHEN $10 THEN subscriptions.pending_camera_count
+            ELSE EXCLUDED.pending_camera_count END,
+          pending_subscription_id = CASE WHEN $10 THEN subscriptions.pending_subscription_id
             ELSE EXCLUDED.pending_subscription_id END,
-          pending_plan_id = CASE WHEN $8 THEN subscriptions.pending_plan_id
+          pending_plan_id = CASE WHEN $10 THEN subscriptions.pending_plan_id
             ELSE EXCLUDED.pending_plan_id END,
-          pending_classes = CASE WHEN $8 THEN subscriptions.pending_classes
+          pending_classes = CASE WHEN $10 THEN subscriptions.pending_classes
             ELSE EXCLUDED.pending_classes END,
-          mandate_status = CASE WHEN $8 THEN subscriptions.mandate_status
+          mandate_status = CASE WHEN $10 THEN subscriptions.mandate_status
             ELSE 'authorization_pending' END,
           updated_at = CURRENT_TIMESTAMP`,
         [
-          userId, normMac, JSON.stringify(desiredClasses), monthlyAmountPaise,
-          newSubscriptionId, newPlanId, effectiveAt, preservePendingSubscription,
+          userId, normMac, JSON.stringify(desiredClasses), JSON.stringify(pricingSnapshot),
+          cameraCount, monthlyAmountPaise, newSubscriptionId, newPlanId,
+          effectiveAt, preservePendingSubscription,
         ]
       );
       if (classAddonPayment) {
@@ -868,6 +1023,7 @@ export class PostgresStore {
     return {
       ...row,
       desired_classes: parseJsonSafe(row.desired_classes, []),
+      pricing_snapshot: parseJsonSafe(row.pricing_snapshot, []),
       added_classes: parseJsonSafe(row.added_classes, []),
       removed_classes: parseJsonSafe(row.removed_classes, []),
     };
@@ -900,6 +1056,72 @@ export class PostgresStore {
     return row
       ? { ...row, selected_classes: parseJsonSafe(row.selected_classes, []) }
       : null;
+  }
+
+  async claimPaymentRefund({ orderId, paymentId }) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        "SELECT * FROM payments WHERE razorpay_order_id = $1 FOR UPDATE",
+        [orderId]
+      );
+      const payment = rows[0];
+      if (!payment || payment.razorpay_payment_id && payment.razorpay_payment_id !== paymentId) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      if (["submitted", "refunded"].includes(payment.refund_status)) {
+        await client.query("COMMIT");
+        return { already_submitted: true, payment };
+      }
+      if (
+        payment.refund_status === "requested" &&
+        payment.refund_started_at &&
+        new Date(payment.refund_started_at).getTime() > Date.now() - 60_000
+      ) {
+        await client.query("COMMIT");
+        return { in_progress: true, payment };
+      }
+      const previousRefundStatus = payment.refund_status || "none";
+      const previousRefundStartedAt = payment.refund_started_at || null;
+      await client.query(
+        `UPDATE payments SET refund_status = 'requested', refund_started_at = CURRENT_TIMESTAMP,
+          refund_error = NULL, razorpay_payment_id = COALESCE(razorpay_payment_id, $2)
+         WHERE razorpay_order_id = $1`,
+        [orderId, paymentId]
+      );
+      await client.query("COMMIT");
+      return {
+        should_process: true,
+        payment,
+        previous_refund_status: previousRefundStatus,
+        previous_refund_started_at: previousRefundStartedAt,
+      };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async markPaymentRefundSubmitted({ orderId, paymentId, refundId }) {
+    await this.pool.query(
+      `UPDATE payments SET status = 'refund_pending', refund_status = 'submitted',
+        razorpay_payment_id = COALESCE(razorpay_payment_id, $2),
+        razorpay_refund_id = $3, refund_error = NULL
+       WHERE razorpay_order_id = $1`,
+      [orderId, paymentId, refundId]
+    );
+  }
+
+  async markPaymentRefundFailed({ orderId, error }) {
+    await this.pool.query(
+      `UPDATE payments SET refund_status = 'failed', refund_error = $2
+       WHERE razorpay_order_id = $1`,
+      [orderId, String(error || "Refund failed").slice(0, 2000)]
+    );
   }
 
   async markClassAddonCaptured({
@@ -936,6 +1158,46 @@ export class PostgresStore {
         await client.query("ROLLBACK");
         return null;
       }
+      const reservationResult = await client.query(
+        `SELECT container_id, classes,
+          (status = 'scheduled' OR expires_at > CURRENT_TIMESTAMP) AS active
+         FROM cloud_capacity_reservations
+         WHERE change_id = $1
+         FOR UPDATE`,
+        [payment.subscription_change_id]
+      );
+      if (
+        !reservationResult.rows.length ||
+        reservationResult.rows.some((reservation) => !reservation.active)
+      ) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      const { rows: subscriptionBefore } = await client.query(
+        `SELECT selected_classes, status, expires_at > CURRENT_TIMESTAMP AS active_entitlement
+         FROM subscriptions WHERE user_id = $1 AND mac_address = $2 FOR UPDATE`,
+        [payment.user_id, payment.mac_address]
+      );
+      if (
+        !change.initial_purchase &&
+        (!subscriptionBefore[0] ||
+          subscriptionBefore[0].status !== "active" ||
+          !subscriptionBefore[0].active_entitlement)
+      ) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      const reservedClasses = new Set(
+        reservationResult.rows.flatMap((row) => parseJsonSafe(row.classes, []))
+      );
+      const requiredClasses = new Set([
+        ...parseJsonSafe(subscriptionBefore[0]?.selected_classes, []),
+        ...parseJsonSafe(change.desired_classes, []),
+      ]);
+      if ([...requiredClasses].some((serviceId) => !reservedClasses.has(serviceId))) {
+        await client.query("ROLLBACK");
+        return null;
+      }
       await client.query(
         `UPDATE payments SET razorpay_payment_id = $1, razorpay_signature = $2,
           status = 'captured', verified_via = $4, raw_payload = $3::jsonb
@@ -946,15 +1208,19 @@ export class PostgresStore {
         await client.query(
           `UPDATE subscriptions SET selected_classes = $1::jsonb, desired_classes = $1::jsonb,
             status = 'active', amount_paise = $2, currency = $3, paid_at = CURRENT_TIMESTAMP,
+            price_snapshot = $5::jsonb,
+            camera_count = $8,
             period_started_at = CURRENT_TIMESTAMP, expires_at = $4, updated_at = CURRENT_TIMESTAMP
-           WHERE user_id = $5 AND mac_address = $6`,
+           WHERE user_id = $6 AND mac_address = $7`,
           [
             JSON.stringify(parseJsonSafe(payment.selected_classes, [])),
             change.monthly_amount_paise,
             payment.currency,
             change.effective_at,
+            JSON.stringify(parseJsonSafe(change.pricing_snapshot, [])),
             payment.user_id,
             payment.mac_address,
+            change.camera_count,
           ]
         );
       } else {
@@ -977,6 +1243,20 @@ export class PostgresStore {
           updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
         [payment.subscription_change_id]
       );
+      const { rows: subscriptionRows } = await client.query(
+        "SELECT selected_classes FROM subscriptions WHERE user_id = $1 AND mac_address = $2",
+        [payment.user_id, payment.mac_address]
+      );
+      const activeClasses = parseJsonSafe(subscriptionRows[0]?.selected_classes, []);
+      const capacityActivated = await this._activateCloudCapacity(
+        client,
+        payment.subscription_change_id,
+        activeClasses
+      );
+      if (!capacityActivated) {
+        await client.query("ROLLBACK");
+        return null;
+      }
       await client.query("COMMIT");
       return {
         user_id: payment.user_id,
@@ -1056,6 +1336,32 @@ export class PostgresStore {
         await client.query("ROLLBACK");
         throw new Error("Complete the class-addition payment before authorizing recurring billing");
       }
+      const { rows: activeReservations } = await client.query(
+        `SELECT classes,
+          (status = 'scheduled' OR expires_at > CURRENT_TIMESTAMP) AS active
+         FROM cloud_capacity_reservations
+         WHERE change_id = $1
+         FOR UPDATE`,
+        [changeId]
+      );
+      const reservedClasses = new Set(
+        activeReservations.flatMap((row) => parseJsonSafe(row.classes, []))
+      );
+      if (
+        (change.proration_status !== "captured" &&
+          (!activeReservations.length ||
+            activeReservations.some((reservation) => !reservation.active))) ||
+        (change.proration_status !== "captured" &&
+          parseJsonSafe(change.desired_classes, []).some((serviceId) => !reservedClasses.has(serviceId)))
+      ) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      await client.query(
+        `UPDATE cloud_capacity_reservations SET status = 'scheduled', expires_at = $2
+         WHERE change_id = $1 AND status = 'pending'`,
+        [changeId, change.effective_at]
+      );
       await client.query(
         `UPDATE subscription_changes SET mandate_status = 'authorized',
           status = 'authorized', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
@@ -1127,10 +1433,18 @@ export class PostgresStore {
         ? parseJsonSafe(current.pending_classes, [])
         : parseJsonSafe(current.selected_classes, []);
       if (isPendingSubscription) {
+        const { rows: changeRows } = await client.query(
+          "SELECT id FROM subscription_changes WHERE new_subscription_id = $1 FOR UPDATE",
+          [subscriptionId]
+        );
         await client.query(
           `UPDATE subscriptions SET
             selected_classes = $1::jsonb, desired_classes = $1::jsonb,
             amount_paise = $2, currency = $3, status = 'active',
+            price_snapshot = COALESCE(pending_price_snapshot, '[]'::jsonb),
+            camera_count = COALESCE(pending_camera_count, camera_count),
+            pending_price_snapshot = NULL,
+            pending_camera_count = NULL,
             razorpay_subscription_id = $4, razorpay_plan_id = pending_plan_id,
             pending_subscription_id = NULL, pending_plan_id = NULL, pending_classes = NULL,
             mandate_status = 'active', paid_at = CURRENT_TIMESTAMP,
@@ -1146,6 +1460,29 @@ export class PostgresStore {
            WHERE new_subscription_id = $1`,
           [subscriptionId]
         );
+        if (changeRows[0]) {
+          const hasReservation = await client.query(
+            "SELECT 1 FROM cloud_capacity_reservations WHERE change_id = $1 LIMIT 1",
+            [changeRows[0].id]
+          );
+          if (hasReservation.rows.length) {
+            const activated = await this._activateCloudCapacity(
+              client,
+              changeRows[0].id,
+              activeClasses
+            );
+            if (!activated) {
+              throw new Error("Scheduled cloud capacity reservation cannot cover the activated plan");
+            }
+          } else {
+            await this._filterCloudAssignments(
+              client,
+              current.user_id,
+              current.mac_address,
+              activeClasses
+            );
+          }
+        }
       } else {
         await client.query(
           `UPDATE subscriptions SET status = 'active', mandate_status = 'active',
@@ -1329,6 +1666,9 @@ export class PostgresStore {
       selected_classes: parseJsonSafe(sub.selected_classes, []),
       desired_classes: parseJsonSafe(sub.desired_classes, []),
       pending_classes: parseJsonSafe(sub.pending_classes, []),
+      price_snapshot: parseJsonSafe(sub.price_snapshot, []),
+      camera_count: sub.camera_count,
+      pending_camera_count: sub.pending_camera_count,
       mandate_status: sub.mandate_status || "inactive",
       razorpay_subscription_id: sub.razorpay_subscription_id || null,
       pending_subscription_id: sub.pending_subscription_id || null,
@@ -1404,118 +1744,418 @@ export class PostgresStore {
     return result.rowCount > 0;
   }
 
-  async createCloudContainer({ id, name, baseUrl, cameraCapacity }) {
+  async createCloudContainer({
+    id,
+    name,
+    baseUrl,
+    cameraCapacity,
+    supportedClasses = [],
+  }) {
     const normalizedUrl = baseUrl.replace(/\/$/, "");
     await this.pool.query(
-      `INSERT INTO cloud_containers (id, name, base_url, camera_capacity)
-       VALUES ($1, $2, $3, $4)`,
-      [id, name, normalizedUrl, cameraCapacity]
+      `INSERT INTO cloud_containers (
+        id, name, base_url, camera_capacity, supported_classes
+       ) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+      [id, name, normalizedUrl, cameraCapacity, JSON.stringify(supportedClasses)]
     );
     return {
       id,
       name,
       base_url: normalizedUrl,
       camera_capacity: cameraCapacity,
+      supported_classes: [...supportedClasses],
+      reported_classes: [],
       health_status: "unknown",
       enabled: true,
     };
   }
 
+  async updateCloudContainer({
+    id,
+    name,
+    baseUrl,
+    cameraCapacity,
+    supportedClasses,
+    enabled,
+  }) {
+    const { rows } = await this.pool.query(
+      `UPDATE cloud_containers SET
+        name = $1, base_url = $2, camera_capacity = $3,
+        supported_classes = $4::jsonb, enabled = $5,
+        updated_at = CURRENT_TIMESTAMP
+       WHERE id = $6 RETURNING *`,
+      [
+        name,
+        baseUrl.replace(/\/$/, ""),
+        cameraCapacity,
+        JSON.stringify(supportedClasses),
+        enabled,
+        id,
+      ]
+    );
+    return rows[0] || null;
+  }
+
   async listCloudContainers() {
     const { rows } = await this.pool.query(
-      `SELECT c.*,
-        COALESCE(SUM(a.camera_count) FILTER (
-          WHERE s.status = 'active' AND s.expires_at > CURRENT_TIMESTAMP
-        ), 0)::INT AS assigned_cameras
-       FROM cloud_containers c
-       LEFT JOIN cloud_container_assignments a ON a.container_id = c.id
-       LEFT JOIN subscriptions s ON s.user_id = a.user_id AND s.mac_address = a.mac_address
-       GROUP BY c.id ORDER BY c.created_at DESC`
+      `WITH occupied_slots AS (
+        SELECT a.user_id, a.mac_address, a.container_id, a.camera_count
+        FROM cloud_container_assignments a
+        JOIN subscriptions s ON s.user_id = a.user_id AND s.mac_address = a.mac_address
+        WHERE s.status = 'active' AND s.expires_at > CURRENT_TIMESTAMP
+        UNION ALL
+        SELECT r.user_id, r.mac_address, r.container_id, r.camera_count
+        FROM cloud_capacity_reservations r
+        WHERE r.status = 'scheduled'
+           OR (r.status = 'pending' AND r.expires_at > CURRENT_TIMESTAMP)
+      ), per_device_slots AS (
+        SELECT user_id, mac_address, container_id, MAX(camera_count) AS camera_count
+        FROM occupied_slots
+        GROUP BY user_id, mac_address, container_id
+      )
+      SELECT c.*,
+        COALESCE(SUM(p.camera_count), 0)::INT AS assigned_cameras
+      FROM cloud_containers c
+      LEFT JOIN per_device_slots p ON p.container_id = c.id
+      GROUP BY c.id ORDER BY c.created_at DESC`
     );
-    return rows;
+    return rows.map((row) => ({
+      ...row,
+      supported_classes: parseJsonSafe(row.supported_classes, []),
+      reported_classes: parseJsonSafe(row.reported_classes, []),
+    }));
   }
 
-  async setCloudContainerHealth(containerId, healthStatus) {
+  async setCloudContainerHealth(containerId, healthStatus, reportedClasses = []) {
     await this.pool.query(
       `UPDATE cloud_containers SET health_status = $1, last_health_check = CURRENT_TIMESTAMP,
-       updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
-      [healthStatus, containerId]
+       reported_classes = $2::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $3`,
+      [healthStatus, JSON.stringify(reportedClasses), containerId]
     );
   }
 
-  async allocateCloudContainer({ userId, macAddress, cameraCount }) {
+  async _cloudCapacitySnapshot(client, userId, macAddress) {
+    const { rows: containers } = await client.query(
+      "SELECT * FROM cloud_containers ORDER BY id FOR UPDATE"
+    );
+    const { rows: activeAssignments } = await client.query(
+      `SELECT a.user_id, a.mac_address, a.container_id, a.camera_count
+       FROM cloud_container_assignments a
+       JOIN subscriptions s ON s.user_id = a.user_id AND s.mac_address = a.mac_address
+       WHERE s.status = 'active' AND s.expires_at > CURRENT_TIMESTAMP
+       FOR UPDATE OF a`
+    );
+    const { rows: reservations } = await client.query(
+      `SELECT user_id, mac_address, container_id, camera_count, status, expires_at
+       FROM cloud_capacity_reservations
+       WHERE status = 'scheduled'
+          OR (status = 'pending' AND expires_at > CURRENT_TIMESTAMP)
+       FOR UPDATE`
+    );
+    const targetMac = normalizeMac(macAddress);
+    const slotsByDevice = new Map();
+    const addSlot = (row) => {
+      const key = `${row.user_id}::${row.mac_address}::${row.container_id}`;
+      slotsByDevice.set(
+        key,
+        Math.max(slotsByDevice.get(key) || 0, Number(row.camera_count))
+      );
+    };
+    activeAssignments.forEach(addSlot);
+    reservations.forEach(addSlot);
+    const usedByContainer = new Map();
+    const targetKey = `${userId}::${targetMac}`;
+    for (const [key, cameraCount] of slotsByDevice) {
+      const keyParts = key.split("::");
+      if (`${keyParts[0]}::${keyParts[1]}` === targetKey) continue;
+      const containerId = keyParts[2];
+      usedByContainer.set(
+        containerId,
+        (usedByContainer.get(containerId) || 0) + cameraCount
+      );
+    }
+    const currentContainerIds = new Set(
+      activeAssignments
+        .filter((row) => row.user_id === userId && row.mac_address === targetMac)
+        .map((row) => row.container_id)
+    );
+    return containers.map((container) => ({
+      ...container,
+      supported_classes: parseJsonSafe(container.supported_classes, []),
+      reported_classes: parseJsonSafe(container.reported_classes, []),
+      available_camera_count:
+        Number(container.camera_capacity) - (usedByContainer.get(container.id) || 0),
+      is_current_assignment: currentContainerIds.has(container.id),
+    }));
+  }
+
+  async reserveCloudCapacity({
+    changeId,
+    userId,
+    macAddress,
+    cameraCount,
+    selectedClasses,
+    expiresAt,
+  }) {
     const normMac = normalizeMac(macAddress);
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      const { rows: containers } = await client.query(
-        `SELECT * FROM cloud_containers
-         WHERE enabled = TRUE AND health_status = 'healthy' FOR UPDATE`
-      );
-      if (containers.length === 0) {
-        await client.query("ROLLBACK");
-        return null;
-      }
-      const { rows: assignments } = await client.query(
-        `SELECT a.container_id, a.user_id, a.mac_address, a.camera_count
-         FROM cloud_container_assignments a
-         JOIN subscriptions s ON s.user_id = a.user_id AND s.mac_address = a.mac_address
-         WHERE s.status = 'active' AND s.expires_at > CURRENT_TIMESTAMP
-         FOR UPDATE OF a`
-      );
-      const usedByContainer = new Map(containers.map((container) => [container.id, 0]));
-      for (const assignment of assignments) {
-        if (usedByContainer.has(assignment.container_id)) {
-          usedByContainer.set(
-            assignment.container_id,
-            usedByContainer.get(assignment.container_id) + Number(assignment.camera_count)
-          );
-        }
-      }
-      const { rows: existingRows } = await client.query(
-        `SELECT container_id, camera_count FROM cloud_container_assignments
-         WHERE user_id = $1 AND mac_address = $2 FOR UPDATE`,
-        [userId, normMac]
-      );
-      const existing = existingRows[0];
-      const existingIsActive = existing && assignments.some(
-        (item) => item.user_id === userId && item.mac_address === normMac
-      );
-      let candidates = containers.filter((container) =>
-        Number(container.camera_capacity) - usedByContainer.get(container.id) >= cameraCount
-      );
-      if (existing && existingIsActive && usedByContainer.has(existing.container_id)) {
-        const currentUsed = usedByContainer.get(existing.container_id) - Number(existing.camera_count);
-        const current = containers.find((item) => item.id === existing.container_id);
-        if (current && Number(current.camera_capacity) - currentUsed >= cameraCount) {
-          candidates = [current];
-        }
-      }
-      candidates.sort((a, b) => {
-        const usedA = usedByContainer.get(a.id) -
-          (existingIsActive && a.id === existing?.container_id ? Number(existing.camera_count) : 0);
-        const usedB = usedByContainer.get(b.id) -
-          (existingIsActive && b.id === existing?.container_id ? Number(existing.camera_count) : 0);
-        return (a.camera_capacity - usedA - cameraCount) -
-          (b.camera_capacity - usedB - cameraCount);
+      const containers = await this._cloudCapacitySnapshot(client, userId, normMac);
+      const assignments = planCloudAssignments({
+        selectedClasses,
+        serviceCatalog: await this.listServiceCatalog(),
+        containers,
+        cameraCount,
       });
-      const selected = candidates[0];
-      if (!selected) {
+      for (const assignment of assignments) {
+        await client.query(
+          `INSERT INTO cloud_capacity_reservations (
+            change_id, user_id, mac_address, container_id, classes,
+            camera_count, expires_at, status
+          ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, 'pending')`,
+          [
+            changeId,
+            userId,
+            normMac,
+            assignment.container_id,
+            JSON.stringify(assignment.classes),
+            cameraCount,
+            expiresAt,
+          ]
+        );
+      }
+      await client.query("COMMIT");
+      return assignments;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async releaseCloudCapacity(changeId) {
+    await this.pool.query(
+      "DELETE FROM cloud_capacity_reservations WHERE change_id = $1",
+      [changeId]
+    );
+  }
+
+  async hasActiveCloudCapacity(changeId) {
+    const { rows } = await this.pool.query(
+      `SELECT COUNT(*) AS total,
+        COUNT(*) FILTER (
+          WHERE status = 'scheduled' OR expires_at > CURRENT_TIMESTAMP
+        ) AS active
+       FROM cloud_capacity_reservations
+       WHERE change_id = $1`,
+      [changeId]
+    );
+    return Number(rows[0]?.total || 0) > 0 &&
+      Number(rows[0]?.active || 0) === Number(rows[0]?.total || 0);
+  }
+
+  async expireSubscriptionChange(changeId) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        "SELECT * FROM subscription_changes WHERE id = $1 FOR UPDATE",
+        [changeId]
+      );
+      const change = rows[0];
+      if (!change || change.status !== "pending") {
         await client.query("ROLLBACK");
         return null;
       }
       await client.query(
-        `INSERT INTO cloud_container_assignments
-          (user_id, mac_address, container_id, camera_count)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (user_id, mac_address) DO UPDATE SET
-          container_id = EXCLUDED.container_id,
-          camera_count = EXCLUDED.camera_count,
-          updated_at = CURRENT_TIMESTAMP`,
-        [userId, normMac, selected.id, cameraCount]
+        `UPDATE subscription_changes SET status = 'expired', updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1`,
+        [changeId]
+      );
+      await client.query(
+        `UPDATE subscriptions SET pending_subscription_id = NULL, pending_plan_id = NULL,
+          pending_classes = NULL, pending_price_snapshot = NULL, pending_camera_count = NULL,
+          desired_classes = selected_classes,
+          status = CASE WHEN status = 'pending' THEN 'unpaid' ELSE status END,
+          mandate_status = CASE
+            WHEN status = 'active' AND expires_at > CURRENT_TIMESTAMP THEN 'active'
+            ELSE 'inactive' END,
+          updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = $1 AND mac_address = $2 AND pending_subscription_id = $3`,
+        [change.user_id, change.mac_address, change.new_subscription_id]
+      );
+      await client.query(
+        "DELETE FROM cloud_capacity_reservations WHERE change_id = $1",
+        [changeId]
       );
       await client.query("COMMIT");
-      return selected;
+      return {
+        ...change,
+        desired_classes: parseJsonSafe(change.desired_classes, []),
+      };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async _activateCloudCapacity(client, changeId, activeClasses) {
+    const { rows: reservations } = await client.query(
+      `SELECT user_id, mac_address, container_id, classes, camera_count,
+        (status = 'scheduled' OR expires_at > CURRENT_TIMESTAMP) AS active
+       FROM cloud_capacity_reservations
+       WHERE change_id = $1
+       ORDER BY container_id
+       FOR UPDATE`,
+      [changeId]
+    );
+    if (!reservations.length || reservations.some((reservation) => !reservation.active)) {
+      return false;
+    }
+    const active = new Set(activeClasses);
+    const reservedClasses = new Set(
+      reservations.flatMap((reservation) => parseJsonSafe(reservation.classes, []))
+    );
+    if (activeClasses.some((serviceId) => !reservedClasses.has(serviceId))) return false;
+    const assignments = reservations
+      .map((reservation) => ({
+        ...reservation,
+        classes: parseJsonSafe(reservation.classes, []).filter((serviceId) =>
+          active.has(serviceId)
+        ),
+      }))
+      .filter((reservation) => reservation.classes.length);
+    const first = reservations[0];
+    await client.query(
+      "DELETE FROM cloud_container_assignments WHERE user_id = $1 AND mac_address = $2",
+      [first.user_id, first.mac_address]
+    );
+    for (const assignment of assignments) {
+      await client.query(
+        `INSERT INTO cloud_container_assignments (
+          user_id, mac_address, container_id, camera_count, classes
+        ) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        [
+          assignment.user_id,
+          assignment.mac_address,
+          assignment.container_id,
+          assignment.camera_count,
+          JSON.stringify(assignment.classes),
+        ]
+      );
+    }
+    await client.query(
+      "DELETE FROM cloud_capacity_reservations WHERE change_id = $1",
+      [changeId]
+    );
+    return true;
+  }
+
+  async _filterCloudAssignments(client, userId, macAddress, activeClasses) {
+    const { rows } = await client.query(
+      `SELECT container_id, classes FROM cloud_container_assignments
+       WHERE user_id = $1 AND mac_address = $2 FOR UPDATE`,
+      [userId, normalizeMac(macAddress)]
+    );
+    const active = new Set(activeClasses);
+    for (const row of rows) {
+      const classes = parseJsonSafe(row.classes, []).filter((serviceId) => active.has(serviceId));
+      if (classes.length) {
+        await client.query(
+          `UPDATE cloud_container_assignments SET classes = $1::jsonb,
+            updated_at = CURRENT_TIMESTAMP
+           WHERE user_id = $2 AND mac_address = $3 AND container_id = $4`,
+          [JSON.stringify(classes), userId, normalizeMac(macAddress), row.container_id]
+        );
+      } else {
+        await client.query(
+          `DELETE FROM cloud_container_assignments
+           WHERE user_id = $1 AND mac_address = $2 AND container_id = $3`,
+          [userId, normalizeMac(macAddress), row.container_id]
+        );
+      }
+    }
+  }
+
+  async activateCloudCapacity(changeId, activeClasses) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const activated = await this._activateCloudCapacity(client, changeId, activeClasses);
+      await client.query("COMMIT");
+      return activated;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async allocateCloudAssignments({ userId, macAddress, cameraCount }) {
+    const normMac = normalizeMac(macAddress);
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows: subscriptions } = await client.query(
+        `SELECT selected_classes, status, expires_at FROM subscriptions
+         WHERE user_id = $1 AND mac_address = $2 FOR UPDATE`,
+        [userId, normMac]
+      );
+      const subscription = subscriptions[0];
+      if (
+        !subscription ||
+        subscription.status !== "active" ||
+        !subscription.expires_at ||
+        new Date(subscription.expires_at).getTime() <= Date.now()
+      ) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      const { rows: devices } = await client.query(
+        "SELECT max_cameras FROM devices WHERE user_id = $1 AND mac_address = $2 FOR UPDATE",
+        [userId, normMac]
+      );
+      if (!devices[0] || Number(devices[0].max_cameras) !== Number(cameraCount)) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      const containers = await this._cloudCapacitySnapshot(client, userId, normMac);
+      const selectedClasses = parseJsonSafe(subscription.selected_classes, []);
+      const assignments = planCloudAssignments({
+        selectedClasses,
+        serviceCatalog: await this.listServiceCatalog(),
+        containers,
+        cameraCount,
+      });
+      await client.query(
+        "DELETE FROM cloud_container_assignments WHERE user_id = $1 AND mac_address = $2",
+        [userId, normMac]
+      );
+      for (const assignment of assignments) {
+        await client.query(
+          `INSERT INTO cloud_container_assignments (
+            user_id, mac_address, container_id, camera_count, classes
+          ) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+          [
+            userId,
+            normMac,
+            assignment.container_id,
+            cameraCount,
+            JSON.stringify(assignment.classes),
+          ]
+        );
+      }
+      await client.query("COMMIT");
+      return assignments.map((assignment) => ({
+        ...containers.find((container) => container.id === assignment.container_id),
+        classes: assignment.classes,
+        camera_count: cameraCount,
+      }));
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;
