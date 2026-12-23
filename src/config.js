@@ -6,7 +6,7 @@ const backendDir = path.dirname(fileURLToPath(import.meta.url));
 export const ONE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
 export const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
-export const CLASS_PRICING_INR = {
+const INITIAL_CLASS_PRICING_INR = {
   vehicle_access: 499,
   truck_entry: 299,
   truck_exit: 299,
@@ -26,6 +26,38 @@ export const CLASS_PRICING_INR = {
   accident: 299,
   crowd: 249,
 };
+
+const SERVICE_INFERENCE_CLASSES = {
+  truck_entry: "vehicle_access",
+  truck_exit: "vehicle_access",
+  person: "crowd",
+};
+
+function formatServiceName(serviceId) {
+  return serviceId
+    .split("_")
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+}
+
+export const DEFAULT_SERVICE_CATALOG = Object.entries(INITIAL_CLASS_PRICING_INR).map(
+  ([serviceId, monthlyInr]) => ({
+    service_id: serviceId,
+    display_name: formatServiceName(serviceId),
+    inference_class: SERVICE_INFERENCE_CLASSES[serviceId] || serviceId,
+    monthly_price_paise: monthlyInr * 100,
+    currency: "INR",
+    enabled_for_new: true,
+    catalog_version: 1,
+  })
+);
+
+export const CLASS_PRICING_INR = Object.fromEntries(
+  DEFAULT_SERVICE_CATALOG.map((service) => [
+    service.service_id,
+    service.monthly_price_paise / 100,
+  ])
+);
 
 export const USE_CASE_PRESETS = {
   vehicle_intrusion_gate: {
@@ -72,7 +104,7 @@ export function loadBackendConfig() {
       process.env.BACKEND_MEDIA_DIR || path.join(backendDir, "..", "media")
     ),
     postgres: {
-      connectionString: process.env.DB_URL || "",
+      connectionString: process.env.DATABASE_URL || "",
       host: process.env.POSTGRES_HOST || "",
       port: Number(process.env.POSTGRES_PORT || 5432),
       user: process.env.POSTGRES_USER || "",
