@@ -9,7 +9,7 @@ import express from "express";
 import multer from "multer";
 
 import {
-  CLASS_PRICING_INR,
+  DEFAULT_SERVICE_CATALOG,
   ONE_YEAR_MS,
   THIRTY_DAYS_MS,
   USE_CASE_PRESETS,
@@ -24,6 +24,7 @@ import {
   verifySubscriptionSignature,
   verifyWebhookSignature,
 } from "./services/razorpay.js";
+import { CloudAllocationError } from "./services/cloudAllocation.js";
 import { issueCloudAccessToken } from "./services/cloudAccessToken.js";
 import { isAllowedPushEndpoint, validatePushSubscription, WebPushService } from "./services/webPush.js";
 import { UserWebSocketHub } from "./ws/hub.js";
@@ -31,9 +32,99 @@ import { UserWebSocketHub } from "./ws/hub.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, "..", "public");
 const PUBLIC_DIST_DIR = path.join(PUBLIC_DIR, "dist");
+const DEFAULT_INTRUSION_RULES = {
+  default_restricted_zone: [0.05, 0.05, 0.95, 0.95],
+  schedule: {
+    enabled: true,
+    always_active: false,
+    start_time: "22:00",
+    end_time: "06:00",
+    days: [0, 1, 2, 3, 4, 5, 6],
+    timezone: "Asia/Kolkata",
+  },
+  cameras: {},
+};
 
 function hashToken(rawToken) {
   return crypto.createHash("sha256").update(String(rawToken)).digest("hex");
+}
+
+function normalizeZone(value) {
+  if (
+    !Array.isArray(value) ||
+    value.length !== 4 ||
+    value.some((part) => !Number.isFinite(Number(part)) || Number(part) < 0 || Number(part) > 1)
+  ) {
+    throw new Error("Restricted zone must contain four normalized coordinates between 0 and 1");
+  }
+  const zone = value.map(Number);
+  if (zone[0] >= zone[2] || zone[1] >= zone[3]) {
+    throw new Error("Restricted zone must have positive width and height");
+  }
+  return zone;
+}
+
+function normalizeIntrusionRules(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Intrusion settings must be an object");
+  }
+  const schedule = value.schedule && typeof value.schedule === "object"
+    ? value.schedule
+    : {};
+  const startTime = String(schedule.start_time || "22:00");
+  const endTime = String(schedule.end_time || "06:00");
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)) {
+    throw new Error("Detection start and end times must use 24-hour HH:MM format");
+  }
+  const days = schedule.days === undefined
+    ? [0, 1, 2, 3, 4, 5, 6]
+    : schedule.days;
+  if (!Array.isArray(days) || days.some((day) => !Number.isInteger(day) || day < 0 || day > 6)) {
+    throw new Error("Detection days must be weekday numbers from 0 (Monday) through 6 (Sunday)");
+  }
+  const timezone = String(schedule.timezone || "Asia/Kolkata");
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+  } catch {
+    throw new Error("Detection timezone must be a valid IANA timezone");
+  }
+  const cameras = value.cameras && typeof value.cameras === "object" && !Array.isArray(value.cameras)
+    ? value.cameras
+    : {};
+  const normalizedCameras = {};
+  for (const [cameraId, cameraRule] of Object.entries(cameras)) {
+    if (!cameraId || cameraId.length > 64 || !cameraRule || typeof cameraRule !== "object") {
+      throw new Error("Camera intrusion rules contain an invalid camera entry");
+    }
+    normalizedCameras[cameraId] = {
+      restricted_zone: normalizeZone(cameraRule.restricted_zone),
+    };
+  }
+  return {
+    default_restricted_zone: normalizeZone(value.default_restricted_zone || DEFAULT_INTRUSION_RULES.default_restricted_zone),
+    schedule: {
+      enabled: schedule.enabled !== false,
+      always_active: schedule.always_active === true,
+      start_time: startTime,
+      end_time: endTime,
+      days: [...new Set(days)].sort(),
+      timezone,
+    },
+    cameras: normalizedCameras,
+  };
+}
+
+function parseMonthlyPricePaise(value) {
+  const text = String(value ?? "").trim();
+  const match = /^(\d{1,6})(?:\.(\d{1,2}))?$/.exec(text);
+  if (!match) {
+    throw new TypeError("Monthly price must be a positive INR amount with at most two decimal places");
+  }
+  const paise = Number(match[1]) * 100 + Number((match[2] || "").padEnd(2, "0") || 0);
+  if (!Number.isSafeInteger(paise) || paise < 100 || paise > 100_000_000) {
+    throw new TypeError("Monthly price must be between INR 1.00 and INR 1,000,000.00");
+  }
+  return paise;
 }
 
 export function createBackendApp({
@@ -51,6 +142,81 @@ export function createBackendApp({
     ...(webPushClient ? { client: webPushClient } : {}),
   });
   pushService.start();
+  async function getServiceCatalogView() {
+    const [catalog, containers] = await Promise.all([
+      store.listServiceCatalog(),
+      store.listCloudContainers(),
+    ]);
+    const deployedInferenceClasses = new Set(
+      containers
+        .filter((container) => container.enabled && container.health_status === "healthy")
+        .flatMap((container) =>
+          (container.supported_classes || []).filter((inferenceClass) =>
+            (container.reported_classes || []).includes(inferenceClass)
+          )
+        )
+    );
+    const services = catalog.map((service) => {
+      const inferenceAvailable = deployedInferenceClasses.has(service.inference_class);
+      return {
+        ...service,
+        monthly_price_inr: service.monthly_price_paise / 100,
+        inference_available: inferenceAvailable,
+        available_for_new: Boolean(service.enabled_for_new && inferenceAvailable),
+      };
+    });
+    return {
+      services,
+      classPricingInr: Object.fromEntries(
+        services.map((service) => [service.service_id, service.monthly_price_inr])
+      ),
+    };
+  }
+
+  async function refreshContainerHealth(container) {
+    try {
+      const response = await fetch(`${container.base_url.replace(/\/$/, "")}/health`, {
+        signal: AbortSignal.timeout(4000),
+      });
+      const health = response.ok ? await response.json() : {};
+      const reportedClasses = normalizeClassList(health.inference_classes);
+      const healthy =
+        response.ok &&
+        health.status === "ok" &&
+        health.auth_enabled === true &&
+        health.container_id === container.id &&
+        Array.isArray(health.inference_classes);
+      await store.setCloudContainerHealth(
+        container.id,
+        healthy ? "healthy" : "unhealthy",
+        healthy ? reportedClasses : []
+      );
+      return healthy;
+    } catch {
+      await store.setCloudContainerHealth(container.id, "unhealthy", []);
+      return false;
+    }
+  }
+
+  function validatePlanServices(selectedClasses, currentClasses, services) {
+    const serviceById = new Map(services.map((service) => [service.service_id, service]));
+    for (const serviceId of selectedClasses) {
+      const service = serviceById.get(serviceId);
+      if (!service) {
+        throw new TypeError(`Unsupported detection class: ${serviceId}`);
+      }
+      if (
+        !currentClasses.includes(serviceId) &&
+        (!service.enabled_for_new || !service.inference_available)
+      ) {
+        const reason = !service.enabled_for_new
+          ? "is not available for new subscriptions"
+          : "is not deployed on an enabled inference container";
+        throw new CloudAllocationError(`Detection service '${serviceId}' ${reason}`, [serviceId]);
+      }
+    }
+    return serviceById;
+  }
   async function createAccountNotification({
     userId,
     macAddress,
@@ -73,6 +239,84 @@ export function createBackendApp({
     });
     wsHub.publishToUser(userId, eventType, notification);
     return notification;
+  }
+  async function expireCapacityCheckout(changeId) {
+    const expired = await store.expireSubscriptionChange(changeId);
+    const change = expired || await store.getSubscriptionChange(changeId);
+    if (change?.new_subscription_id && ["pending", "expired"].includes(change.status)) {
+      try {
+        await rzp.cancelSubscription(change.new_subscription_id, false);
+      } catch (error) {
+        console.error("Could not cancel expired Razorpay checkout:", error);
+      }
+    }
+    return change;
+  }
+
+  async function refundUnfulfillablePayment(payment, paymentId, reason) {
+    const claim = await store.claimPaymentRefund({
+      orderId: payment.razorpay_order_id,
+      paymentId,
+    });
+    if (!claim) throw new Error("Unable to claim the captured payment for refund");
+    if (claim.already_submitted || claim.in_progress) return claim;
+    try {
+      let refund = null;
+      if (
+        claim.previous_refund_status === "requested" &&
+        claim.previous_refund_started_at
+      ) {
+        const previousAttempt = new Date(claim.previous_refund_started_at).getTime();
+        if (previousAttempt <= Date.now() - 60_000) {
+          const existingRefunds = await rzp.fetchPaymentRefunds(paymentId);
+          if (!existingRefunds) {
+            throw new Error("Could not confirm an earlier Razorpay refund attempt");
+          }
+          refund = existingRefunds.items?.find(
+            (item) =>
+              item.notes?.vigorvision_order_id === payment.razorpay_order_id &&
+              Number(item.amount) === Number(payment.amount_paise)
+          ) || null;
+        }
+      }
+      if (!refund) {
+        refund = await rzp.createRefund({
+          paymentId,
+          amountPaise: Number(payment.amount_paise),
+          notes: {
+            vigorvision_order_id: payment.razorpay_order_id,
+            reason,
+          },
+        });
+      }
+      if (!refund?.id) throw new Error("Razorpay did not return a refund reference");
+      await store.markPaymentRefundSubmitted({
+        orderId: payment.razorpay_order_id,
+        paymentId,
+        refundId: refund.id,
+      });
+      await createAccountNotification({
+        userId: payment.user_id,
+        macAddress: payment.mac_address,
+        kind: "payment_refund",
+        title: "Payment refund initiated",
+        message: `A captured payment could not be applied because cloud capacity was unavailable. Razorpay refund ${refund.id} was initiated.`,
+        payload: {
+          mac_address: payment.mac_address,
+          razorpay_refund_id: refund.id,
+          amount_paise: payment.amount_paise,
+        },
+        eventType: "payment_refund",
+        dedupeKey: `payment-refund:${payment.razorpay_order_id}`,
+      });
+      return { refund_id: refund.id };
+    } catch (error) {
+      await store.markPaymentRefundFailed({
+        orderId: payment.razorpay_order_id,
+        error: error.message,
+      });
+      throw error;
+    }
   }
   const allowedDashboardOrigins = new Set(
     (config.dashboardOrigins || []).map((origin) => new URL(origin).origin)
@@ -144,19 +388,30 @@ export function createBackendApp({
             ) {
               return res.status(400).json({ error: "Razorpay payment amount or currency does not match the stored order" });
             }
-            const activated = await store.markClassAddonCaptured({
-              orderId,
-              paymentId,
-              rawPayload: event,
-              verifiedVia: "webhook",
-            }) || await store.markPaymentCapturedAndActivate({
-              orderId,
-              paymentId,
-              verifiedVia: "webhook",
-              rawPayload: event,
-              paidAt: new Date(),
-              expiresAt: new Date(Date.now() + THIRTY_DAYS_MS),
-            });
+            const activated = expectedPayment?.kind === "class_addon"
+              ? await store.markClassAddonCaptured({
+                  orderId,
+                  paymentId,
+                  rawPayload: event,
+                  verifiedVia: "webhook",
+                })
+              : await store.markPaymentCapturedAndActivate({
+                  orderId,
+                  paymentId,
+                  verifiedVia: "webhook",
+                  rawPayload: event,
+                  paidAt: new Date(),
+                  expiresAt: new Date(Date.now() + THIRTY_DAYS_MS),
+                });
+            if (expectedPayment?.kind === "class_addon" && !activated) {
+              await expireCapacityCheckout(expectedPayment.subscription_change_id);
+              await refundUnfulfillablePayment(
+                expectedPayment,
+                paymentId,
+                "capacity_reservation_expired"
+              );
+              return res.json({ received: true, refunded: true });
+            }
             if (activated) {
               await createAccountNotification({
                 userId: activated.user_id,
@@ -212,6 +467,14 @@ export function createBackendApp({
             if (change && payment?.id && change.status === "pending") {
               if (change.proration_status === "created") {
                 return res.status(409).json({ error: "Prorated class payment has not been captured" });
+              }
+              if (
+                change.proration_status !== "captured" &&
+                !(await store.hasActiveCloudCapacity(change.id))
+              ) {
+                await store.expireSubscriptionChange(change.id);
+                await rzp.cancelSubscription(change.new_subscription_id, false);
+                return res.json({ received: true, checkout_expired: true });
               }
               if (change.previous_subscription_id) {
                 await rzp.cancelSubscription(change.previous_subscription_id, true);
@@ -690,7 +953,8 @@ export function createBackendApp({
         return res.status(400).json({ error: "A valid device MAC address is required" });
       }
       const normalizedClasses = normalizeClassList(requested_classes);
-      if (normalizedClasses.some((cls) => !Object.hasOwn(CLASS_PRICING_INR, cls))) {
+      const catalog = await store.listServiceCatalog();
+      if (normalizedClasses.some((cls) => !catalog.some((service) => service.service_id === cls))) {
         return res.status(400).json({ error: "One or more requested classes are unsupported" });
       }
       const cameraCount = Number(max_cameras);
@@ -711,7 +975,7 @@ export function createBackendApp({
         nvrType: nvr_type,
         subnet,
       });
-      const quote = calculatePlanPricing(normalizedClasses, cameraCount);
+      const quote = calculatePlanPricing(normalizedClasses, cameraCount, catalog);
       return res.json({ device, quote });
     } catch (err) {
       if (err instanceof TypeError) {
@@ -737,7 +1001,11 @@ export function createBackendApp({
       if (!/^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$/.test(String(mac_address || ""))) {
         return res.status(400).json({ error: "A valid device MAC address is required" });
       }
-      const plan = calculatePlanPricing(requested_classes, camera_count);
+      const plan = calculatePlanPricing(
+        requested_classes,
+        camera_count,
+        await store.listServiceCatalog()
+      );
       if (plan.selected_classes.length === 0) {
         return res.status(400).json({ error: "Select at least one detection class" });
       }
@@ -769,17 +1037,25 @@ export function createBackendApp({
   });
 
   // --- PRICING & RAZORPAY PAYMENTS ---
-  app.get("/api/payments/pricing", (req, res) => {
-    res.json({
-      currency: config.razorpay.currency,
-      class_pricing_inr: CLASS_PRICING_INR,
-      pricing_basis: "per_class_per_camera_per_month",
-      use_cases: USE_CASE_PRESETS,
-    });
+  app.get("/api/payments/pricing", async (_req, res) => {
+    try {
+      const { services, classPricingInr } = await getServiceCatalogView();
+      return res.json({
+        currency: "INR",
+        class_pricing_inr: classPricingInr,
+        services,
+        pricing_basis: "per_camera_per_month",
+        use_cases: USE_CASE_PRESETS,
+      });
+    } catch (error) {
+      console.error("Failed to read service catalog:", error);
+      return res.status(500).json({ error: "Unable to load current service pricing" });
+    }
   });
 
   app.post("/api/payments/create-subscription-checkout", requireAuth, requireUserAccount, async (req, res) => {
     let remoteSubscriptionId = null;
+    let reservedChangeId = null;
     try {
       if (!rzp.isConfigured() || !config.razorpay.webhookSecret) {
         return res.status(503).json({
@@ -797,10 +1073,67 @@ export function createBackendApp({
         return res.status(404).json({ error: "Device must be registered before checkout" });
       }
 
-      const pricing = calculatePlanPricing(selected_classes, camera_count);
+      const [catalogView, currentStatus] = await Promise.all([
+        getServiceCatalogView(),
+        store.getSubscriptionStatus({
+          userId: req.user.id,
+          macAddress,
+        }),
+      ]);
+      let current = currentStatus;
+      const requestedClasses = normalizeClassList(selected_classes);
+      const snapshotForCurrent = Array.isArray(current.price_snapshot) && current.price_snapshot.length
+        ? current.price_snapshot
+        : DEFAULT_SERVICE_CATALOG.filter((service) =>
+            (current.selected_classes || []).includes(service.service_id)
+          ).map((service) => ({
+            class_name: service.service_id,
+            monthly_price_paise: service.monthly_price_paise,
+            catalog_version: service.catalog_version,
+          }));
+      const snapshotPerCameraPaise = snapshotForCurrent.reduce(
+        (total, item) => total + Number(item.monthly_price_paise || 0),
+        0
+      );
+      const inferredCameraCount = snapshotPerCameraPaise > 0 &&
+        Number(current.amount_paise) % snapshotPerCameraPaise === 0
+        ? Number(current.amount_paise) / snapshotPerCameraPaise
+        : null;
+      const currentCameraCount = Number(current.camera_count || inferredCameraCount || device.max_cameras);
+      validatePlanServices(
+        requestedClasses,
+        current.selected_classes || [],
+        catalogView.services
+      );
+      const planChanged = JSON.stringify(
+        [...requestedClasses].sort()
+      ) !== JSON.stringify([...(current.selected_classes || [])].sort()) ||
+        currentCameraCount !== Number(camera_count);
+      let quoteCatalog = catalogView.services;
+      if (!planChanged && snapshotForCurrent.length) {
+        const grandfatheredPrices = new Map(
+          snapshotForCurrent.map((item) => [item.class_name, item])
+        );
+        quoteCatalog = catalogView.services.map((service) => {
+          const snapshot = grandfatheredPrices.get(service.service_id);
+          return snapshot
+            ? {
+                ...service,
+                monthly_price_paise: snapshot.monthly_price_paise,
+                catalog_version: snapshot.catalog_version || service.catalog_version,
+              }
+            : service;
+        });
+      }
+      const pricing = calculatePlanPricing(selected_classes, camera_count, quoteCatalog);
       if (!pricing.selected_classes.length) {
         return res.status(400).json({ error: "Select at least one detection class" });
       }
+      validatePlanServices(
+        pricing.selected_classes,
+        planChanged ? [] : current.selected_classes || [],
+        planChanged ? catalogView.services : quoteCatalog
+      );
       if (
         Number(device.max_cameras) !== pricing.camera_count ||
         JSON.stringify([...device.requested_classes].sort()) !==
@@ -811,10 +1144,6 @@ export function createBackendApp({
         });
       }
 
-      const current = await store.getSubscriptionStatus({
-        userId: req.user.id,
-        macAddress,
-      });
       const unverifiedChange = await store.getPendingSubscriptionChange(
         req.user.id,
         macAddress
@@ -824,6 +1153,19 @@ export function createBackendApp({
           JSON.stringify([...unverifiedChange.desired_classes].sort()) ===
             JSON.stringify([...pricing.selected_classes].sort())
         ) {
+          const reservationActive = await store.hasActiveCloudCapacity(unverifiedChange.id);
+          if (!reservationActive) {
+            await store.expireSubscriptionChange(unverifiedChange.id);
+            try {
+              await rzp.cancelSubscription(unverifiedChange.new_subscription_id, false);
+            } catch (cancelError) {
+              console.error("Could not cancel expired Razorpay checkout:", cancelError);
+            }
+            current = await store.getSubscriptionStatus({
+              userId: req.user.id,
+              macAddress,
+            });
+          } else {
           return res.json({
             change_id: unverifiedChange.id,
             checkout_url: `${config.publicBaseUrl}/pay/recurring?change_id=${encodeURIComponent(unverifiedChange.id)}`,
@@ -838,10 +1180,12 @@ export function createBackendApp({
             effective_at: unverifiedChange.effective_at,
             resumed: true,
           });
+          }
+        } else {
+          return res.status(409).json({
+            error: "A subscription change is already awaiting authorization. Complete it before requesting another plan change.",
+          });
         }
-        return res.status(409).json({
-          error: "A subscription change is already awaiting authorization. Complete it before requesting another plan change.",
-        });
       }
 
       let preservePendingSubscription = false;
@@ -897,7 +1241,8 @@ export function createBackendApp({
       if (currentlyPaid && additions.length) {
         const additionMonthlyPaise = calculatePlanPricing(
           additions,
-          pricing.camera_count
+          pricing.camera_count,
+          quoteCatalog
         ).amount_paise;
         const periodStart = current.period_started_at
           ? new Date(current.period_started_at)
@@ -910,6 +1255,10 @@ export function createBackendApp({
         if (prorationAmountPaise >= 100) chargeClasses = additions;
         else prorationAmountPaise = 0;
       }
+
+      const changeId = crypto.randomUUID();
+      reservedChangeId = changeId;
+      const reservationExpiresAt = new Date(Date.now() + 60 * 60 * 1000);
 
       let planId = await store.getRecurringPlan({
         amountPaise: pricing.amount_paise,
@@ -930,7 +1279,6 @@ export function createBackendApp({
         });
       }
 
-      const changeId = crypto.randomUUID();
       const subscription = await rzp.createSubscription({
         planId,
         totalCount: 1200,
@@ -970,6 +1318,8 @@ export function createBackendApp({
         newSubscriptionId: subscription.id,
         newPlanId: planId,
         desiredClasses: pricing.selected_classes,
+        pricingSnapshot: pricing.items,
+        cameraCount: pricing.camera_count,
         addedClasses: chargeClasses,
         removedClasses: removals,
         prorationAmountPaise,
@@ -987,6 +1337,17 @@ export function createBackendApp({
             }
           : null,
       });
+      await store.reserveCloudCapacity({
+        changeId,
+        userId: req.user.id,
+        macAddress,
+        cameraCount: pricing.camera_count,
+        selectedClasses: [...new Set([
+          ...currentClasses,
+          ...pricing.selected_classes,
+        ])],
+        expiresAt: reservationExpiresAt,
+      });
 
       return res.status(201).json({
         change_id: changeId,
@@ -1003,8 +1364,17 @@ export function createBackendApp({
         removed_classes: removals,
         proration_required: Boolean(order),
         effective_at: effectiveAt.toISOString(),
+        reservation_expires_at: reservationExpiresAt.toISOString(),
       });
     } catch (error) {
+      if (reservedChangeId) {
+        try {
+          await store.expireSubscriptionChange(reservedChangeId);
+          await store.releaseCloudCapacity(reservedChangeId);
+        } catch (releaseError) {
+          console.error("Could not release failed checkout capacity reservation:", releaseError);
+        }
+      }
       if (remoteSubscriptionId) {
         try {
           await rzp.cancelSubscription(remoteSubscriptionId, false);
@@ -1014,6 +1384,12 @@ export function createBackendApp({
       }
       if (error instanceof TypeError) {
         return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof CloudAllocationError) {
+        return res.status(409).json({
+          error: error.message,
+          missing_classes: error.missingClasses,
+        });
       }
       return res.status(502).json({ error: error.message });
     }
@@ -1035,6 +1411,14 @@ export function createBackendApp({
     const change = await store.getSubscriptionChange(changeId);
     if (!change || !["pending", "authorized"].includes(change.status)) {
       return res.status(404).send("This subscription change is no longer available.");
+    }
+    if (
+      change.status === "pending" &&
+      change.proration_status !== "captured" &&
+      !(await store.hasActiveCloudCapacity(change.id))
+    ) {
+      await expireCapacityCheckout(change.id);
+      return res.status(410).send("This checkout expired because its cloud-capacity reservation ended. Start checkout again.");
     }
     if (!["created", "captured", "not_required"].includes(change.proration_status)) {
       return res.status(409).send("The initial payment is not ready for checkout.");
@@ -1212,7 +1596,16 @@ authorizeButton.addEventListener("click",()=>{
         rawPayload: req.body,
       });
       if (!captured) {
-        return res.status(409).json({ verified: false, error: "Payment could not be applied to this plan change" });
+        await expireCapacityCheckout(change.id);
+        await refundUnfulfillablePayment(
+          localPayment,
+          razorpay_payment_id,
+          "capacity_reservation_expired"
+        );
+        return res.status(409).json({
+          verified: false,
+          error: "The cloud-capacity reservation expired. A Razorpay refund has been initiated.",
+        });
       }
       return res.json({ verified: true, added_classes: captured.added_classes });
     } catch (error) {
@@ -1254,6 +1647,16 @@ authorizeButton.addEventListener("click",()=>{
       }
       if (change.proration_status === "created") {
         return res.status(409).json({ verified: false, error: "Complete the current-period payment before authorizing renewal" });
+      }
+      if (
+        change.proration_status !== "captured" &&
+        !(await store.hasActiveCloudCapacity(change.id))
+      ) {
+        await expireCapacityCheckout(change.id);
+        return res.status(410).json({
+          verified: false,
+          error: "Cloud capacity reservation expired. Start checkout again.",
+        });
       }
       if (change.previous_subscription_id) {
         try {
@@ -1333,52 +1736,59 @@ authorizeButton.addEventListener("click",()=>{
         });
       }
       const containers = await store.listCloudContainers();
-      await Promise.all(containers.filter((item) => item.enabled).map(async (item) => {
-        try {
-          const response = await fetch(`${item.base_url.replace(/\/$/, "")}/health`, {
-            signal: AbortSignal.timeout(4000),
-          });
-          const health = response.ok ? await response.json() : {};
-          const healthy =
-            response.ok &&
-            health.status === "ok" &&
-            health.auth_enabled === true &&
-            health.container_id === item.id;
-          await store.setCloudContainerHealth(item.id, healthy ? "healthy" : "unhealthy");
-        } catch {
-          await store.setCloudContainerHealth(item.id, "unhealthy");
-        }
-      }));
+      await Promise.all(containers.filter((item) => item.enabled).map(refreshContainerHealth));
 
-      const container = await store.allocateCloudContainer({
+      const assignments = await store.allocateCloudAssignments({
         userId: req.user.id,
         macAddress,
         cameraCount: Number(device.max_cameras),
       });
-      if (!container) {
-        return res.status(503).json({ error: "No healthy cloud container has enough camera capacity" });
+      if (!assignments?.length) {
+        return res.status(503).json({ error: "No healthy cloud container can serve the subscribed services" });
       }
 
-      const access = issueCloudAccessToken({
-        userId: req.user.id,
-        macAddress,
-        requestedClasses: subscription.selected_classes,
-        cameraCount: Number(device.max_cameras),
-        containerId: container.id,
-        secret: config.cloudTokenSecret,
-        ttlSeconds: config.cloudTokenTtlSeconds,
+      const rules = await store.getDeviceRules(req.user.id, macAddress);
+      const accessAssignments = assignments.map((container) => {
+        const access = issueCloudAccessToken({
+          userId: req.user.id,
+          macAddress,
+          requestedClasses: container.classes,
+          cameraCount: Number(device.max_cameras),
+          containerId: container.id,
+          intrusionRules: rules,
+          secret: config.cloudTokenSecret,
+          ttlSeconds: config.cloudTokenTtlSeconds,
+        });
+        return {
+          container_id: container.id,
+          cloud_url: container.base_url,
+          classes: container.classes,
+          access_token: access.token,
+          token_expires_at: access.expires_at,
+        };
       });
       return res.json({
         user_id: req.user.id,
         mac_address: macAddress,
         requested_classes: subscription.selected_classes,
-        cloud_url: container.base_url,
-        container_id: container.id,
-        access_token: access.token,
-        token_expires_at: access.expires_at,
+        assignments: accessAssignments,
+        ...(accessAssignments.length === 1
+          ? {
+              cloud_url: accessAssignments[0].cloud_url,
+              container_id: accessAssignments[0].container_id,
+              access_token: accessAssignments[0].access_token,
+              token_expires_at: accessAssignments[0].token_expires_at,
+            }
+          : {}),
         subscription_expires_at: subscription.expires_at,
       });
     } catch (error) {
+      if (error instanceof CloudAllocationError) {
+        return res.status(503).json({
+          error: error.message,
+          missing_classes: error.missingClasses,
+        });
+      }
       return res.status(500).json({ error: error.message });
     }
   });
@@ -1477,7 +1887,79 @@ authorizeButton.addEventListener("click",()=>{
       : res.status(404).json({ error: "Camera is not registered to this account and device" });
   });
 
+  app.get("/api/admin/services", requireAuth, requireAdmin, async (_req, res) => {
+    const { services } = await getServiceCatalogView();
+    return res.json({ services });
+  });
+
+  app.post("/api/admin/services", requireAuth, requireAdmin, async (req, res) => {
+    const serviceId = String(req.body?.service_id || "").trim().toLowerCase();
+    const displayName = String(req.body?.display_name || "").trim();
+    const inferenceClass = String(req.body?.inference_class || "").trim().toLowerCase();
+    if (
+      !/^[a-z][a-z0-9_]{0,99}$/.test(serviceId) ||
+      !/^[a-z][a-z0-9_]{0,99}$/.test(inferenceClass) ||
+      !displayName ||
+      displayName.length > 150 ||
+      typeof req.body?.enabled_for_new !== "boolean"
+    ) {
+      return res.status(400).json({
+        error: "Provide a lowercase service ID, display name, inference class, and availability flag",
+      });
+    }
+    try {
+      const services = await store.listServiceCatalog();
+      if (services.some((service) => service.service_id === serviceId)) {
+        return res.status(409).json({ error: "That service ID already exists" });
+      }
+      const service = await store.upsertServiceCatalog({
+        service_id: serviceId,
+        display_name: displayName,
+        inference_class: inferenceClass,
+        monthly_price_paise: parseMonthlyPricePaise(req.body?.monthly_price_inr),
+        enabled_for_new: req.body.enabled_for_new,
+      });
+      return res.status(201).json({ service });
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+  });
+
+  app.put("/api/admin/services/:serviceId", requireAuth, requireAdmin, async (req, res) => {
+    const serviceId = String(req.params.serviceId || "").trim().toLowerCase();
+    const existing = (await store.listServiceCatalog()).find(
+      (service) => service.service_id === serviceId
+    );
+    if (!existing) return res.status(404).json({ error: "Service not found" });
+    const displayName = String(req.body?.display_name || "").trim();
+    if (
+      (req.body?.inference_class !== undefined &&
+        String(req.body.inference_class).trim().toLowerCase() !== existing.inference_class) ||
+      !displayName ||
+      displayName.length > 150 ||
+      typeof req.body?.enabled_for_new !== "boolean"
+    ) {
+      return res.status(400).json({
+        error: "Inference class is immutable; provide a display name and availability flag",
+      });
+    }
+    try {
+      const service = await store.upsertServiceCatalog({
+        service_id: serviceId,
+        display_name: displayName,
+        inference_class: existing.inference_class,
+        monthly_price_paise: parseMonthlyPricePaise(req.body?.monthly_price_inr),
+        enabled_for_new: req.body.enabled_for_new,
+      });
+      return res.json({ service });
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+  });
+
   app.get("/api/admin/cloud-containers", requireAuth, requireAdmin, async (_req, res) => {
+    const current = await store.listCloudContainers();
+    await Promise.all(current.filter((item) => item.enabled).map(refreshContainerHealth));
     return res.json({ containers: await store.listCloudContainers() });
   });
 
@@ -1508,24 +1990,60 @@ authorizeButton.addEventListener("click",()=>{
         name: String(name).trim(),
         baseUrl: target.origin + target.pathname.replace(/\/$/, ""),
         cameraCapacity: capacity,
+        supportedClasses: [],
       });
-      try {
-        const health = await fetch(`${container.base_url}/health`, {
-          signal: AbortSignal.timeout(4000),
-        });
-        const status = health.ok ? await health.json() : {};
-        const healthy =
-          health.ok &&
-          status.status === "ok" &&
-          status.auth_enabled === true &&
-          status.container_id === container.id;
-        await store.setCloudContainerHealth(container.id, healthy ? "healthy" : "unhealthy");
-      } catch {
-        await store.setCloudContainerHealth(container.id, "unhealthy");
-      }
-      return res.status(201).json({ container });
+      await refreshContainerHealth(container);
+      const registered = (await store.listCloudContainers()).find((item) => item.id === container.id);
+      return res.status(201).json({ container: registered || container });
     } catch (error) {
       return res.status(409).json({ error: error.message });
+    }
+  });
+
+  app.put("/api/admin/cloud-containers/:containerId", requireAuth, requireAdmin, async (req, res) => {
+    const id = String(req.params.containerId || "");
+    const existing = (await store.listCloudContainers()).find((item) => item.id === id);
+    if (!existing) return res.status(404).json({ error: "Cloud container not found" });
+    let target;
+    try {
+      target = new URL(String(req.body?.base_url || ""));
+    } catch {
+      return res.status(400).json({ error: "base_url must be a valid HTTP(S) URL" });
+    }
+    const capacity = Number(req.body?.camera_capacity);
+    const supportedClasses = normalizeClassList(req.body?.supported_classes);
+    if (
+      !String(req.body?.name || "").trim() ||
+      !["http:", "https:"].includes(target.protocol) ||
+      target.username ||
+      target.password ||
+      !Number.isInteger(capacity) ||
+      capacity < Math.max(1, Number(existing.assigned_cameras || 0)) ||
+      capacity > 10000 ||
+      typeof req.body?.enabled !== "boolean" ||
+      !supportedClasses.every((inferenceClass) =>
+        (existing.reported_classes || []).includes(inferenceClass)
+      )
+    ) {
+      return res.status(400).json({
+        error: "Container settings are invalid; capabilities must be reported by the running container and capacity cannot fall below current usage",
+      });
+    }
+    try {
+      const updated = await store.updateCloudContainer({
+        id,
+        name: String(req.body.name).trim(),
+        baseUrl: target.origin + target.pathname.replace(/\/$/, ""),
+        cameraCapacity: capacity,
+        supportedClasses,
+        enabled: req.body.enabled,
+      });
+      if (!updated) return res.status(404).json({ error: "Cloud container not found" });
+      await refreshContainerHealth(updated);
+      const container = (await store.listCloudContainers()).find((item) => item.id === id);
+      return res.json({ container: container || updated });
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
     }
   });
 
@@ -1555,14 +2073,29 @@ authorizeButton.addEventListener("click",()=>{
 
   app.get("/api/rules", requireAuth, requireUserAccount, async (req, res) => {
     const mac = String(req.query.mac_address || "DEFAULT");
-    const rules = await store.getDeviceRules(req.user.id, mac);
+    const accountUserId = await resolveAccountUserId(req, res);
+    if (!accountUserId) return;
+    const rules = await store.getDeviceRules(accountUserId, mac);
     return res.json({ rules });
   });
 
   app.put("/api/rules", requireAuth, requireUserAccount, async (req, res) => {
     const mac = String(req.query.mac_address || req.body?.mac_address || "DEFAULT");
-    const rules = req.body?.rules || req.body || {};
-    const saved = await store.upsertDeviceRules(req.user.id, mac, rules);
+    const accountUserId = await resolveAccountUserId(req, res);
+    if (!accountUserId) return;
+    if (mac !== "DEFAULT" && !(await store.getDevicesForUser(accountUserId, mac)).length) {
+      return res.status(404).json({ error: "Device is not registered to this account" });
+    }
+    const supplied = req.body?.rules || req.body || {};
+    let rules;
+    try {
+      rules = {
+        intrusion: normalizeIntrusionRules(supplied.intrusion || supplied),
+      };
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+    const saved = await store.upsertDeviceRules(accountUserId, mac, rules);
     return res.json({ rules: saved });
   });
 
