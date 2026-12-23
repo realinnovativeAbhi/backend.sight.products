@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { THIRTY_DAYS_MS } from "./config.js";
+import { DEFAULT_SERVICE_CATALOG, THIRTY_DAYS_MS } from "./config.js";
+import { planCloudAssignments } from "./services/cloudAllocation.js";
 
 export function normalizeMac(mac) {
   const hex = String(mac || "")
@@ -38,6 +39,12 @@ export class InMemoryStore {
     this.pushSubscriptions = new Map();
     this.pushDeliveryJobs = [];
     this.rules = new Map();
+    this.serviceCatalog = new Map(
+      DEFAULT_SERVICE_CATALOG.map((service) => [service.service_id, { ...service }])
+    );
+    this.cloudContainers = new Map();
+    this.cloudAssignments = new Map();
+    this.cloudCapacityReservations = new Map();
     this._notifSeq = 1;
     this._pushJobSeq = 1;
   }
@@ -287,70 +294,266 @@ export class InMemoryStore {
     return true;
   }
 
-  async createCloudContainer({ id, name, baseUrl, cameraCapacity }) {
+  async listServiceCatalog() {
+    return [...this.serviceCatalog.values()].map((service) => ({ ...service }));
+  }
+
+  async upsertServiceCatalog(service) {
+    const existing = this.serviceCatalog.get(service.service_id);
+    if (existing && existing.inference_class !== service.inference_class) {
+      throw new Error("An existing service's inference class is immutable; create a new service ID");
+    }
+    const changed = !existing ||
+      existing.display_name !== service.display_name ||
+      existing.monthly_price_paise !== service.monthly_price_paise ||
+      existing.enabled_for_new !== service.enabled_for_new;
+    const record = {
+      ...existing,
+      ...service,
+      currency: "INR",
+      catalog_version: existing
+        ? existing.catalog_version + (changed ? 1 : 0)
+        : 1,
+      updated_at: new Date().toISOString(),
+    };
+    this.serviceCatalog.set(record.service_id, record);
+    return { ...record };
+  }
+
+  async createCloudContainer({
+    id,
+    name,
+    baseUrl,
+    cameraCapacity,
+    supportedClasses = [],
+  }) {
     const container = {
       id,
       name,
       base_url: baseUrl.replace(/\/$/, ""),
       camera_capacity: cameraCapacity,
       assigned_cameras: 0,
+      supported_classes: [...new Set(supportedClasses)],
+      reported_classes: [],
       enabled: true,
-      health_status: "healthy",
+      health_status: "unknown",
     };
-    if (!this.cloudContainers) this.cloudContainers = new Map();
     this.cloudContainers.set(container.id, container);
     return container;
   }
 
   async listCloudContainers() {
-    return this.cloudContainers ? [...this.cloudContainers.values()] : [];
+    const used = this._cloudCameraUsage();
+    return [...this.cloudContainers.values()].map((container) => ({
+      ...container,
+      assigned_cameras: used.get(container.id) || 0,
+    }));
   }
 
-  async setCloudContainerHealth(containerId, healthStatus) {
+  async updateCloudContainer({ id, name, baseUrl, cameraCapacity, supportedClasses, enabled }) {
+    const container = this.cloudContainers.get(id);
+    if (!container) return null;
+    Object.assign(container, {
+      name,
+      base_url: baseUrl.replace(/\/$/, ""),
+      camera_capacity: cameraCapacity,
+      supported_classes: [...new Set(supportedClasses)],
+      enabled,
+    });
+    return { ...container };
+  }
+
+  async setCloudContainerHealth(containerId, healthStatus, reportedClasses = []) {
     const container = this.cloudContainers?.get(containerId);
-    if (container) container.health_status = healthStatus;
+    if (container) {
+      container.health_status = healthStatus;
+      container.reported_classes = [...new Set(reportedClasses)];
+    }
   }
 
-  async allocateCloudContainer({ userId, macAddress, cameraCount }) {
-    const normMac = normalizeMac(macAddress);
-    const containers = await this.listCloudContainers();
-    if (!this.cloudAssignments) this.cloudAssignments = new Map();
-    for (const container of containers) {
-      container.assigned_cameras = 0;
-    }
-    for (const [key, assignment] of this.cloudAssignments) {
-      const [assignedUser, assignedMac] = key.split("::");
-      const subscription = this.subscriptions.get(`${assignedUser}::${assignedMac}`);
-      const active = subscription?.status === "active" &&
-        subscription.expires_at && new Date(subscription.expires_at) > new Date();
-      const assignedContainer = this.cloudContainers.get(assignment.container_id);
-      if (active && assignedContainer) {
-        assignedContainer.assigned_cameras += assignment.camera_count;
+  _cloudCameraUsage(excludeUserId = null, excludeMacAddress = null) {
+    const now = Date.now();
+    const perDevice = new Map();
+    const add = (userId, macAddress, containerId, cameraCount) => {
+      if (userId === excludeUserId && macAddress === excludeMacAddress) return;
+      const key = `${userId}::${macAddress}::${containerId}`;
+      perDevice.set(key, Math.max(perDevice.get(key) || 0, Number(cameraCount)));
+    };
+    for (const [key, assignments] of this.cloudAssignments) {
+      const [userId, macAddress] = key.split("::");
+      const subscription = this.subscriptions.get(`${userId}::${macAddress}`);
+      if (
+        subscription?.status === "active" &&
+        subscription.expires_at &&
+        new Date(subscription.expires_at).getTime() > now
+      ) {
+        for (const assignment of assignments) {
+          add(userId, macAddress, assignment.container_id, assignment.camera_count);
+        }
       }
     }
-    const existing = this.cloudAssignments?.get(`${userId}::${normMac}`);
-    const candidates = containers.filter((container) => {
-      const current = container.assigned_cameras || 0;
-      const released = existing?.container_id === container.id ? existing.camera_count : 0;
-      return container.enabled && container.health_status === "healthy" &&
-        container.camera_capacity - current + released >= cameraCount;
-    });
-    candidates.sort((a, b) =>
-      a.camera_capacity - a.assigned_cameras - cameraCount -
-      (b.camera_capacity - b.assigned_cameras - cameraCount)
-    );
-    const selected = candidates[0];
-    if (!selected) return null;
-    if (existing) {
-      const previous = this.cloudContainers.get(existing.container_id);
-      if (previous) previous.assigned_cameras -= existing.camera_count;
+    for (const reservations of this.cloudCapacityReservations.values()) {
+      for (const reservation of reservations) {
+        if (
+          reservation.status === "scheduled" ||
+          new Date(reservation.expires_at).getTime() > now
+        ) {
+          add(
+            reservation.user_id,
+            reservation.mac_address,
+            reservation.container_id,
+            reservation.camera_count
+          );
+        }
+      }
     }
-    this.cloudAssignments.set(`${userId}::${normMac}`, {
-      container_id: selected.id,
-      camera_count: cameraCount,
+    const used = new Map();
+    for (const [key, count] of perDevice) {
+      const containerId = key.slice(key.lastIndexOf("::") + 2);
+      used.set(containerId, (used.get(containerId) || 0) + count);
+    }
+    return used;
+  }
+
+  async reserveCloudCapacity({
+    changeId,
+    userId,
+    macAddress,
+    cameraCount,
+    selectedClasses,
+    expiresAt,
+  }) {
+    const normMac = normalizeMac(macAddress);
+    const used = this._cloudCameraUsage(userId, normMac);
+    const containers = [...this.cloudContainers.values()].map((container) => ({
+      ...container,
+      available_camera_count: container.camera_capacity - (used.get(container.id) || 0),
+      is_current_assignment: (this.cloudAssignments.get(`${userId}::${normMac}`) || [])
+        .some((assignment) => assignment.container_id === container.id),
+    }));
+    const assignments = planCloudAssignments({
+      selectedClasses,
+      serviceCatalog: await this.listServiceCatalog(),
+      containers,
+      cameraCount,
     });
-    selected.assigned_cameras += cameraCount;
-    return selected;
+    this.cloudCapacityReservations.set(changeId, assignments.map((assignment) => ({
+      ...assignment,
+      user_id: userId,
+      mac_address: normMac,
+      expires_at: new Date(expiresAt).toISOString(),
+      status: "pending",
+    })));
+    return assignments;
+  }
+
+  async releaseCloudCapacity(changeId) {
+    this.cloudCapacityReservations.delete(changeId);
+  }
+
+  async hasActiveCloudCapacity(changeId) {
+    const reservations = this.cloudCapacityReservations.get(changeId) || [];
+    return reservations.length > 0 && reservations.every((reservation) =>
+      reservation.status === "scheduled" ||
+      new Date(reservation.expires_at).getTime() > Date.now()
+    );
+  }
+
+  async expireSubscriptionChange(changeId) {
+    const change = this.subscriptionChanges.get(changeId);
+    if (!change || change.status !== "pending") return null;
+    change.status = "expired";
+    const subscription = this.subscriptions.get(`${change.user_id}::${change.mac_address}`);
+    if (subscription?.pending_subscription_id === change.new_subscription_id) {
+      subscription.pending_subscription_id = null;
+      subscription.pending_plan_id = null;
+      subscription.pending_classes = null;
+      subscription.pending_price_snapshot = null;
+      subscription.pending_camera_count = null;
+      subscription.desired_classes = [...(subscription.selected_classes || [])];
+      if (subscription.status === "pending") subscription.status = "unpaid";
+      subscription.mandate_status =
+        subscription.status === "active" &&
+        subscription.expires_at &&
+        new Date(subscription.expires_at) > new Date()
+          ? "active"
+          : "inactive";
+    }
+    this.cloudCapacityReservations.delete(changeId);
+    return change;
+  }
+
+  async activateCloudCapacity(changeId, activeClasses) {
+    const reservations = this.cloudCapacityReservations.get(changeId);
+    if (!reservations || !reservations.length || !reservations.every((reservation) =>
+      reservation.status === "scheduled" ||
+      new Date(reservation.expires_at).getTime() > Date.now()
+    )) return false;
+    const active = new Set(activeClasses);
+    const reservedClasses = new Set(reservations.flatMap((reservation) => reservation.classes));
+    if (activeClasses.some((serviceId) => !reservedClasses.has(serviceId))) return false;
+    const assignments = reservations
+      .map((reservation) => ({
+        container_id: reservation.container_id,
+        camera_count: reservation.camera_count,
+        classes: reservation.classes.filter((serviceId) => active.has(serviceId)),
+      }))
+      .filter((reservation) => reservation.classes.length);
+    if (assignments.length) {
+      const first = reservations[0];
+      this.cloudAssignments.set(
+        `${first.user_id}::${first.mac_address}`,
+        assignments
+      );
+    }
+    this.cloudCapacityReservations.delete(changeId);
+    return true;
+  }
+
+  _filterCloudAssignments(userId, macAddress, activeClasses) {
+    const key = `${userId}::${normalizeMac(macAddress)}`;
+    const active = new Set(activeClasses);
+    const assignments = (this.cloudAssignments.get(key) || [])
+      .map((assignment) => ({
+        ...assignment,
+        classes: assignment.classes.filter((serviceId) => active.has(serviceId)),
+      }))
+      .filter((assignment) => assignment.classes.length);
+    this.cloudAssignments.set(key, assignments);
+  }
+
+  async allocateCloudAssignments({ userId, macAddress, cameraCount }) {
+    const normMac = normalizeMac(macAddress);
+    const subscription = this.subscriptions.get(`${userId}::${normMac}`);
+    if (
+      !subscription ||
+      subscription.status !== "active" ||
+      !subscription.expires_at ||
+      new Date(subscription.expires_at) <= new Date()
+    ) {
+      return null;
+    }
+    const used = this._cloudCameraUsage(userId, normMac);
+    const existing = this.cloudAssignments.get(`${userId}::${normMac}`) || [];
+    const containers = [...this.cloudContainers.values()].map((container) => ({
+      ...container,
+      available_camera_count: container.camera_capacity - (used.get(container.id) || 0),
+      is_current_assignment: existing.some(
+        (assignment) => assignment.container_id === container.id
+      ),
+    }));
+    const assignments = planCloudAssignments({
+      selectedClasses: subscription.selected_classes || [],
+      serviceCatalog: await this.listServiceCatalog(),
+      containers,
+      cameraCount,
+    });
+    this.cloudAssignments.set(`${userId}::${normMac}`, assignments);
+    return assignments.map((assignment) => ({
+      ...this.cloudContainers.get(assignment.container_id),
+      classes: assignment.classes,
+      camera_count: assignment.camera_count,
+    }));
   }
 
   async listAdminCustomers() {
@@ -448,6 +651,8 @@ export class InMemoryStore {
       new_subscription_id: change.newSubscriptionId,
       new_plan_id: change.newPlanId,
       desired_classes: [...change.desiredClasses],
+      pricing_snapshot: [...(change.pricingSnapshot || [])],
+      camera_count: Number(change.cameraCount || 1),
       added_classes: [...change.addedClasses],
       removed_classes: [...change.removedClasses],
       proration_order_id: change.prorationOrderId,
@@ -466,12 +671,15 @@ export class InMemoryStore {
         user_id: change.userId,
         mac_address: normMac,
         selected_classes: [],
+        price_snapshot: [],
         status: "pending",
         amount_paise: change.monthlyAmountPaise,
         currency: "INR",
         expires_at: null,
       }),
       desired_classes: [...change.desiredClasses],
+      pending_price_snapshot: [...(change.pricingSnapshot || [])],
+      pending_camera_count: Number(change.cameraCount || 1),
       updated_at: new Date().toISOString(),
     };
     if (!change.preservePendingSubscription) {
@@ -479,6 +687,8 @@ export class InMemoryStore {
         pending_subscription_id: change.newSubscriptionId,
         pending_plan_id: change.newPlanId,
         pending_classes: [...change.desiredClasses],
+        pending_price_snapshot: [...(change.pricingSnapshot || [])],
+        pending_camera_count: Number(change.cameraCount || 1),
         mandate_status: "authorization_pending",
       });
     }
@@ -538,6 +748,51 @@ export class InMemoryStore {
     return this.payments.get(orderId) || null;
   }
 
+  async claimPaymentRefund({ orderId, paymentId }) {
+    const payment = this.payments.get(orderId);
+    if (!payment || (payment.razorpay_payment_id && payment.razorpay_payment_id !== paymentId)) {
+      return null;
+    }
+    if (["submitted", "refunded"].includes(payment.refund_status)) {
+      return { already_submitted: true, payment };
+    }
+    if (
+      payment.refund_status === "requested" &&
+      new Date(payment.refund_started_at).getTime() > Date.now() - 60_000
+    ) {
+      return { in_progress: true, payment };
+    }
+    const previousRefundStatus = payment.refund_status || "none";
+    const previousRefundStartedAt = payment.refund_started_at || null;
+    payment.refund_status = "requested";
+    payment.refund_started_at = new Date().toISOString();
+    payment.refund_error = null;
+    payment.razorpay_payment_id ||= paymentId;
+    return {
+      should_process: true,
+      payment,
+      previous_refund_status: previousRefundStatus,
+      previous_refund_started_at: previousRefundStartedAt,
+    };
+  }
+
+  async markPaymentRefundSubmitted({ orderId, paymentId, refundId }) {
+    const payment = this.payments.get(orderId);
+    if (!payment) return;
+    payment.status = "refund_pending";
+    payment.refund_status = "submitted";
+    payment.razorpay_payment_id ||= paymentId;
+    payment.razorpay_refund_id = refundId;
+    payment.refund_error = null;
+  }
+
+  async markPaymentRefundFailed({ orderId, error }) {
+    const payment = this.payments.get(orderId);
+    if (!payment) return;
+    payment.refund_status = "failed";
+    payment.refund_error = String(error || "Refund failed").slice(0, 2000);
+  }
+
   async markClassAddonCaptured({ orderId, paymentId, signature, rawPayload }) {
     const payment = this.payments.get(orderId);
     if (!payment || payment.kind !== "class_addon") return null;
@@ -552,29 +807,72 @@ export class InMemoryStore {
           }
         : null;
     }
+    const reservations = this.cloudCapacityReservations.get(payment.subscription_change_id) || [];
+    const validReservations = reservations.length > 0 && reservations.every((reservation) =>
+      reservation.status === "scheduled" ||
+      new Date(reservation.expires_at).getTime() > Date.now()
+    );
+    if (!validReservations) return null;
+    const subKey = `${payment.user_id}::${payment.mac_address}`;
+    const subscription = this.subscriptions.get(subKey);
+    const reservedClasses = new Set(
+      reservations.flatMap((reservation) => reservation.classes)
+    );
+    const requiredActiveClasses = change.initial_purchase
+      ? [...new Set([
+          ...payment.selected_classes,
+          ...change.desired_classes,
+        ])]
+      : [...new Set([
+          ...(subscription?.selected_classes || []),
+          ...payment.selected_classes,
+          ...change.desired_classes,
+        ])];
+    if (requiredActiveClasses.some((serviceId) => !reservedClasses.has(serviceId))) {
+      return null;
+    }
+    if (
+      !change.initial_purchase &&
+      (!subscription ||
+        subscription.status !== "active" ||
+        !subscription.expires_at ||
+        new Date(subscription.expires_at).getTime() <= Date.now())
+    ) {
+      return null;
+    }
+    const targetActiveClasses = change.initial_purchase
+      ? [...new Set([...payment.selected_classes, ...change.desired_classes])]
+      : [...new Set([
+          ...(subscription.selected_classes || []),
+          ...payment.selected_classes,
+          ...change.desired_classes,
+        ])];
+    const capacityActivated = await this.activateCloudCapacity(
+      payment.subscription_change_id,
+      targetActiveClasses
+    );
+    if (!capacityActivated) return null;
+
     payment.status = "captured";
     payment.razorpay_payment_id = paymentId;
     payment.razorpay_signature = signature;
     payment.verified_via = "server_hmac";
     payment.raw_payload = rawPayload;
     change.proration_status = "captured";
-    const subKey = `${payment.user_id}::${payment.mac_address}`;
-    const subscription = this.subscriptions.get(subKey);
     if (change.initial_purchase) {
       Object.assign(subscription, {
-        selected_classes: [...payment.selected_classes],
-        desired_classes: [...payment.selected_classes],
+        selected_classes: targetActiveClasses,
+        desired_classes: targetActiveClasses,
+        price_snapshot: [...(change.pricing_snapshot || [])],
+        camera_count: Number(change.camera_count || 1),
         status: "active",
         amount_paise: change.monthly_amount_paise,
         paid_at: new Date().toISOString(),
         period_started_at: new Date().toISOString(),
         expires_at: new Date(change.effective_at).toISOString(),
       });
-    } else if (subscription && subscription.expires_at && new Date(subscription.expires_at) > new Date()) {
-      subscription.selected_classes = [...new Set([
-        ...(subscription.selected_classes || []),
-        ...payment.selected_classes,
-      ])];
+    } else if (subscription) {
+      subscription.selected_classes = targetActiveClasses;
       subscription.status = "active";
     }
     return {
@@ -618,6 +916,21 @@ export class InMemoryStore {
     if (change.proration_status === "created") {
       throw new Error("Complete the class-addition payment before authorizing recurring billing");
     }
+    const reservations = this.cloudCapacityReservations.get(changeId) || [];
+    const hasActiveReservation = reservations.length > 0 && reservations.every((reservation) =>
+      reservation.status === "scheduled" ||
+      new Date(reservation.expires_at).getTime() > Date.now()
+    );
+    const reservedClasses = new Set(reservations.flatMap((reservation) => reservation.classes));
+    if (
+      (!hasActiveReservation && change.proration_status !== "captured") ||
+      (change.proration_status !== "captured" &&
+        change.desired_classes.some((serviceId) => !reservedClasses.has(serviceId)))
+    ) return null;
+    for (const reservation of reservations) {
+      reservation.status = "scheduled";
+      reservation.expires_at = new Date(change.effective_at).toISOString();
+    }
     change.mandate_status = "authorized";
     change.status = "authorized";
     const sub = this.subscriptions.get(`${change.user_id}::${change.mac_address}`);
@@ -625,6 +938,8 @@ export class InMemoryStore {
       pending_subscription_id: change.new_subscription_id,
       pending_plan_id: change.new_plan_id,
       pending_classes: [...change.desired_classes],
+      pending_price_snapshot: [...(change.pricing_snapshot || [])],
+      pending_camera_count: Number(change.camera_count || 1),
       desired_classes: [...change.desired_classes],
       mandate_status: "replacement_authorized",
     });
@@ -666,6 +981,14 @@ export class InMemoryStore {
       status: "active",
       mandate_status: "active",
       amount_paise: amountPaise,
+      price_snapshot: isPendingSubscription
+        ? [...(sub.pending_price_snapshot || [])]
+        : [...(sub.price_snapshot || [])],
+      pending_price_snapshot: isPendingSubscription ? null : sub.pending_price_snapshot,
+      camera_count: isPendingSubscription
+        ? Number(sub.pending_camera_count || change?.camera_count || sub.camera_count || 1)
+        : Number(sub.camera_count || 1),
+      pending_camera_count: isPendingSubscription ? null : sub.pending_camera_count,
       currency,
       razorpay_subscription_id: subscriptionId,
       razorpay_plan_id: isPendingSubscription ? sub.pending_plan_id : sub.razorpay_plan_id,
@@ -676,6 +999,14 @@ export class InMemoryStore {
       period_started_at: currentStart,
       expires_at: currentEnd,
     });
+    if (change) {
+      if (this.cloudCapacityReservations.has(change.id)) {
+        const activated = await this.activateCloudCapacity(change.id, activeClasses);
+        if (!activated) throw new Error("Scheduled cloud capacity reservation cannot cover the activated plan");
+      } else {
+        this._filterCloudAssignments(sub.user_id, sub.mac_address, activeClasses);
+      }
+    }
     if (change) change.status = "active";
     this.recurringTransactions.set(paymentId, {
       payment_id: paymentId,
@@ -772,6 +1103,9 @@ export class InMemoryStore {
         selected_classes: [],
         desired_classes: [],
         pending_classes: [],
+        price_snapshot: [],
+        camera_count: null,
+        pending_camera_count: null,
         mandate_status: "inactive",
         expires_at: null,
       };
@@ -782,6 +1116,9 @@ export class InMemoryStore {
       selected_classes: sub.selected_classes || [],
       desired_classes: sub.desired_classes || [],
       pending_classes: sub.pending_classes || [],
+      price_snapshot: sub.price_snapshot || [],
+      camera_count: sub.camera_count ?? null,
+      pending_camera_count: sub.pending_camera_count ?? null,
       paid: isActive,
       allowed_to_start: isActive,
       status: isActive ? "active" : sub.status === "active" ? "expired" : sub.status,
