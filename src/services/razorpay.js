@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { CLASS_PRICING_INR } from "../config.js";
+import { DEFAULT_SERVICE_CATALOG } from "../config.js";
 
 export function normalizeClassList(classes) {
   if (!Array.isArray(classes)) return [];
@@ -14,29 +14,57 @@ export function normalizeClassList(classes) {
   return out;
 }
 
-export function calculatePlanPricing(selectedClasses, cameraCount = 1) {
+export function calculatePlanPricing(
+  selectedClasses,
+  cameraCount = 1,
+  serviceCatalog = DEFAULT_SERVICE_CATALOG
+) {
   const normalized = normalizeClassList(selectedClasses);
   const cams = Number(cameraCount);
   if (!Number.isInteger(cams) || cams < 1 || cams > 60) {
     throw new TypeError("camera_count must be an integer between 1 and 60");
   }
-  const unknownClass = normalized.find((cls) => !Object.hasOwn(CLASS_PRICING_INR, cls));
+  const services = Array.isArray(serviceCatalog)
+    ? serviceCatalog
+    : Object.entries(serviceCatalog || {}).map(([serviceId, monthlyInr]) => ({
+        service_id: serviceId,
+        display_name: serviceId,
+        inference_class: serviceId,
+        monthly_price_paise: Math.round(Number(monthlyInr) * 100),
+        currency: "INR",
+        catalog_version: 1,
+      }));
+  const servicesById = new Map(services.map((service) => [service.service_id, service]));
+  const unknownClass = normalized.find((cls) => !servicesById.has(cls));
   if (unknownClass) {
     throw new TypeError(`Unsupported detection class: ${unknownClass}`);
   }
-  const items = normalized.map((cls) => ({
-    class_name: cls,
-    monthly_inr: CLASS_PRICING_INR[cls],
-  }));
-  const perCameraInr = items.reduce((acc, item) => acc + item.monthly_inr, 0);
-  const totalInr = perCameraInr * cams;
+  const items = normalized.map((cls) => {
+    const service = servicesById.get(cls);
+    if (!Number.isSafeInteger(service.monthly_price_paise) || service.monthly_price_paise < 0) {
+      throw new TypeError(`Invalid monthly price for detection class: ${cls}`);
+    }
+    return {
+      class_name: cls,
+      display_name: service.display_name || cls,
+      inference_class: service.inference_class || cls,
+      monthly_price_paise: service.monthly_price_paise,
+      monthly_inr: service.monthly_price_paise / 100,
+      catalog_version: service.catalog_version || 1,
+    };
+  });
+  const perCameraPaise = items.reduce((acc, item) => acc + item.monthly_price_paise, 0);
+  const totalPaise = perCameraPaise * cams;
+  if (!Number.isSafeInteger(totalPaise)) {
+    throw new TypeError("Calculated subscription amount exceeds the supported range");
+  }
   return {
     selected_classes: normalized,
     camera_count: cams,
     items,
-    per_camera_inr: perCameraInr,
-    amount_inr: totalInr,
-    amount_paise: Math.round(totalInr * 100),
+    per_camera_inr: perCameraPaise / 100,
+    amount_inr: totalPaise / 100,
+    amount_paise: totalPaise,
     currency: "INR",
   };
 }
@@ -182,6 +210,27 @@ export class RazorpayClient {
       `/v1/subscriptions/${encodeURIComponent(subscriptionId)}/cancel`,
       { method: "POST", body: { cancel_at_cycle_end: cancelAtCycleEnd } }
     );
+  }
+
+  async createRefund({ paymentId, amountPaise, notes = {} }) {
+    if (!paymentId || !Number.isInteger(amountPaise) || amountPaise < 100) {
+      throw new TypeError("A payment ID and positive integer refund amount are required");
+    }
+    return this.request(`/v1/payments/${encodeURIComponent(paymentId)}/refund`, {
+      method: "POST",
+      body: { amount: amountPaise, notes },
+    });
+  }
+
+  async fetchPaymentRefunds(paymentId) {
+    if (!this.isConfigured()) return null;
+    const auth = Buffer.from(`${this.keyId}:${this.keySecret}`).toString("base64");
+    const resp = await fetch(
+      `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}/refunds`,
+      { headers: { Authorization: `Basic ${auth}` } }
+    );
+    if (!resp.ok) return null;
+    return resp.json();
   }
 
   async request(endpoint, { method, body }) {
