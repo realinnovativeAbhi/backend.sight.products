@@ -1188,31 +1188,6 @@ export function createBackendApp({
         }
       }
 
-      let preservePendingSubscription = false;
-      if (current.pending_subscription_id) {
-        const scheduled = await store.getSubscriptionChangeBySubscriptionId(
-          current.pending_subscription_id
-        );
-        if (scheduled?.status === "authorized") {
-          if (
-            JSON.stringify([...scheduled.desired_classes].sort()) ===
-            JSON.stringify([...pricing.selected_classes].sort())
-          ) {
-            return res.json({
-              already_configured: true,
-              selected_classes: scheduled.desired_classes,
-              effective_at: scheduled.effective_at,
-              mandate_status: "authorized",
-            });
-          }
-          preservePendingSubscription = true;
-        } else {
-          return res.status(409).json({
-            error: "The next-cycle subscription is not yet authorized. Complete its checkout before changing the plan.",
-          });
-        }
-      }
-
       const currentlyPaid = current.allowed_to_start;
       const currentClasses = currentlyPaid ? current.selected_classes : [];
       const classSetEqual =
@@ -1230,31 +1205,20 @@ export function createBackendApp({
 
       const now = new Date();
       const currentExpiry = currentlyPaid ? new Date(current.expires_at) : null;
-      const effectiveAt = currentExpiry && currentExpiry > now
+      const isOngoingPaidEdit = currentlyPaid && !classSetEqual;
+      const effectiveAt = isOngoingPaidEdit && currentExpiry && currentExpiry > now
         ? currentExpiry
-        : new Date(now.getTime() + THIRTY_DAYS_MS);
+        : (currentExpiry && currentExpiry > now
+          ? currentExpiry
+          : new Date(now.getTime() + THIRTY_DAYS_MS));
       const additions = pricing.selected_classes.filter((cls) => !currentClasses.includes(cls));
       const removals = currentClasses.filter((cls) => !pricing.selected_classes.includes(cls));
-      let prorationAmountPaise = currentlyPaid ? 0 : pricing.amount_paise;
-      let chargeClasses = currentlyPaid ? [] : [...pricing.selected_classes];
-
-      if (currentlyPaid && additions.length) {
-        const additionMonthlyPaise = calculatePlanPricing(
-          additions,
-          pricing.camera_count,
-          quoteCatalog
-        ).amount_paise;
-        const periodStart = current.period_started_at
-          ? new Date(current.period_started_at)
-          : new Date(currentExpiry.getTime() - THIRTY_DAYS_MS);
-        const periodLength = Math.max(1, currentExpiry.getTime() - periodStart.getTime());
-        const remainingLength = Math.max(0, currentExpiry.getTime() - now.getTime());
-        prorationAmountPaise = Math.round(
-          additionMonthlyPaise * Math.min(1, remainingLength / periodLength)
-        );
-        if (prorationAmountPaise >= 100) chargeClasses = additions;
-        else prorationAmountPaise = 0;
-      }
+      // An edit to an ongoing paid month is cycle-neutral: keep the current entitlement
+      // unchanged until expiry and require a fresh mandate for the next cycle.
+      const prorationAmountPaise = isOngoingPaidEdit ? 0 : (currentlyPaid ? 0 : pricing.amount_paise);
+      const chargeClasses = isOngoingPaidEdit
+        ? []
+        : (currentlyPaid ? [] : [...pricing.selected_classes]);
 
       const changeId = crypto.randomUUID();
       reservedChangeId = changeId;
@@ -1312,9 +1276,7 @@ export function createBackendApp({
         id: changeId,
         userId: req.user.id,
         macAddress,
-        previousSubscriptionId: preservePendingSubscription
-          ? current.pending_subscription_id
-          : current.razorpay_subscription_id || null,
+        previousSubscriptionId: null,
         newSubscriptionId: subscription.id,
         newPlanId: planId,
         desiredClasses: pricing.selected_classes,
@@ -1327,7 +1289,7 @@ export function createBackendApp({
         monthlyAmountPaise: pricing.amount_paise,
         initialPurchase: !currentlyPaid,
         effectiveAt,
-        preservePendingSubscription,
+        preservePendingSubscription: false,
         classAddonPayment: order
           ? {
               orderId: order.id,
@@ -1349,6 +1311,18 @@ export function createBackendApp({
         expiresAt: reservationExpiresAt,
       });
 
+      if (isOngoingPaidEdit) {
+        const mandatesToCancel = [
+          current.pending_subscription_id,
+          current.razorpay_subscription_id,
+        ].filter((id, index, ids) => id && ids.indexOf(id) === index);
+        for (const mandateId of mandatesToCancel) {
+          if (mandateId === subscription.id) continue;
+          await rzp.cancelSubscription(mandateId, false);
+          await store.updateRecurringSubscriptionStatus(mandateId, "cancelled");
+        }
+      }
+
       return res.status(201).json({
         change_id: changeId,
         checkout_url: `${config.publicBaseUrl}/pay/recurring?change_id=${encodeURIComponent(changeId)}`,
@@ -1365,6 +1339,8 @@ export function createBackendApp({
         proration_required: Boolean(order),
         effective_at: effectiveAt.toISOString(),
         reservation_expires_at: reservationExpiresAt.toISOString(),
+        existing_mandate_cancelled: isOngoingPaidEdit,
+        next_charge_at: isOngoingPaidEdit ? effectiveAt.toISOString() : null,
       });
     } catch (error) {
       if (reservedChangeId) {
@@ -1965,6 +1941,10 @@ authorizeButton.addEventListener("click",()=>{
 
   app.post("/api/admin/cloud-containers", requireAuth, requireAdmin, async (req, res) => {
     const { container_id, name, base_url, camera_capacity } = req.body || {};
+    const supportedClasses = normalizeClassList(req.body?.supported_classes);
+    const knownInferenceClasses = new Set(
+      (await store.listServiceCatalog()).map((service) => service.inference_class)
+    );
     let target;
     try {
       target = new URL(String(base_url || ""));
@@ -1975,6 +1955,8 @@ authorizeButton.addEventListener("click",()=>{
     if (
       !name ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(container_id || "")) ||
+      supportedClasses.length < 1 ||
+      supportedClasses.some((inferenceClass) => !knownInferenceClasses.has(inferenceClass)) ||
       !["http:", "https:"].includes(target.protocol) ||
       target.username ||
       target.password ||
@@ -1990,7 +1972,7 @@ authorizeButton.addEventListener("click",()=>{
         name: String(name).trim(),
         baseUrl: target.origin + target.pathname.replace(/\/$/, ""),
         cameraCapacity: capacity,
-        supportedClasses: [],
+        supportedClasses,
       });
       await refreshContainerHealth(container);
       const registered = (await store.listCloudContainers()).find((item) => item.id === container.id);
