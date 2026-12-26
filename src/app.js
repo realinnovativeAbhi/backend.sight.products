@@ -45,6 +45,17 @@ const DEFAULT_INTRUSION_RULES = {
   cameras: {},
 };
 
+const DEFAULT_VEHICLE_ACCESS_RULES = {
+  default_gate_line: {
+    x1: 0.0,
+    y1: 0.60,
+    x2: 1.0,
+    y2: 0.60,
+    entry_direction: "down",
+  },
+  cameras: {},
+};
+
 function hashToken(rawToken) {
   return crypto.createHash("sha256").update(String(rawToken)).digest("hex");
 }
@@ -62,6 +73,21 @@ function normalizeZone(value) {
     throw new Error("Restricted zone must have positive width and height");
   }
   return zone;
+}
+
+function normalizeGateLine(line) {
+  if (!line || typeof line !== "object") {
+    throw new Error("Vehicle gate line must be an object");
+  }
+  const coords = [line.x1, line.y1, line.x2, line.y2].map(Number);
+  if (coords.some((part) => !Number.isFinite(part) || part < 0 || part > 1)) {
+    throw new Error("Vehicle gate line coordinates must be between 0 and 1");
+  }
+  const direction = String(line.entry_direction || "down").toLowerCase();
+  if (!["up", "down", "left", "right"].includes(direction)) {
+    throw new Error("Vehicle entry direction must be up, down, left, or right");
+  }
+  return { x1: coords[0], y1: coords[1], x2: coords[2], y2: coords[3], entry_direction: direction };
 }
 
 function normalizeIntrusionRules(value) {
@@ -111,6 +137,27 @@ function normalizeIntrusionRules(value) {
       timezone,
     },
     cameras: normalizedCameras,
+  };
+}
+
+function normalizeVehicleAccessRules(value) {
+  const vehicleAccess = value && typeof value === "object" && !Array.isArray(value)
+    ? value
+    : DEFAULT_VEHICLE_ACCESS_RULES;
+  const vehicleCameras = {};
+  for (const [cameraId, cameraRule] of Object.entries(
+    vehicleAccess.cameras && typeof vehicleAccess.cameras === "object"
+      ? vehicleAccess.cameras
+      : {}
+  )) {
+    if (!cameraId || cameraId.length > 64 || !cameraRule?.gate_line) {
+      throw new Error("Camera vehicle rules contain an invalid gate line");
+    }
+    vehicleCameras[cameraId] = { gate_line: normalizeGateLine(cameraRule.gate_line) };
+  }
+  return {
+    default_gate_line: normalizeGateLine(vehicleAccess.default_gate_line || DEFAULT_VEHICLE_ACCESS_RULES.default_gate_line),
+    cameras: vehicleCameras,
   };
 }
 
@@ -2117,8 +2164,14 @@ authorizeButton.addEventListener("click",()=>{
     const supplied = req.body?.rules || req.body || {};
     let rules;
     try {
+      const existing = await store.getDeviceRules(accountUserId, mac);
       rules = {
-        intrusion: normalizeIntrusionRules(supplied.intrusion || supplied),
+        intrusion: normalizeIntrusionRules(supplied.intrusion || DEFAULT_INTRUSION_RULES),
+        vehicle_access: normalizeVehicleAccessRules(
+          supplied.vehicle_access ||
+          existing.vehicle_access ||
+          DEFAULT_VEHICLE_ACCESS_RULES
+        ),
       };
     } catch (error) {
       return res.status(400).json({ error: error.message });
