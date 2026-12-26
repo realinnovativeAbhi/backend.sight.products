@@ -314,6 +314,13 @@ export class PostgresStore {
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       )`,
+      `CREATE TABLE IF NOT EXISTS class_aliases (
+        alias VARCHAR(100) PRIMARY KEY,
+        canonical_class VARCHAR(100) NOT NULL,
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
       `CREATE TABLE IF NOT EXISTS cloud_capacity_reservations (
         change_id VARCHAR(36) NOT NULL REFERENCES subscription_changes(id) ON DELETE CASCADE,
         user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -454,6 +461,43 @@ export class PostgresStore {
         ]
       );
     }
+    for (const [alias, canonicalClass] of [
+      ["truck_entry", "vehicle_access"],
+      ["truck_exit", "vehicle_access"],
+      ["vehicle_entry", "vehicle_access"],
+      ["vehicle_exit", "vehicle_access"],
+      ["grenade", "granade"],
+      ["person", "crowd"],
+      ["face_recognition", "intrusion"],
+    ]) {
+      await this.pool.query(
+        `INSERT INTO class_aliases (alias, canonical_class)
+         VALUES ($1, $2)
+         ON CONFLICT (alias) DO NOTHING`,
+        [alias, canonicalClass]
+      );
+    }
+    await this.pool.query(`
+      UPDATE service_catalog
+      SET display_name = 'Truck Entry & Exit',
+          inference_class = 'vehicle_access',
+          monthly_price_paise = 49900,
+          enabled_for_new = TRUE,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE service_id = 'vehicle_access'
+    `);
+    await this.pool.query(`
+      UPDATE service_catalog
+      SET enabled_for_new = FALSE,
+          inference_class = 'vehicle_access',
+          display_name = CASE
+            WHEN service_id = 'truck_entry' THEN 'Legacy Truck Entry'
+            WHEN service_id = 'truck_exit' THEN 'Legacy Truck Exit'
+            ELSE display_name
+          END,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE service_id IN ('truck_entry', 'truck_exit')
+    `);
     await this.pool.query(
       "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_notifications_dedupe ON user_notifications(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL"
     );
@@ -507,6 +551,7 @@ export class PostgresStore {
       "cloud_containers",
       "cloud_container_assignments",
       "service_catalog",
+      "class_aliases",
       "cloud_capacity_reservations",
     ];
     const { rows } = await this.pool.query(
@@ -526,6 +571,27 @@ export class PostgresStore {
       "SELECT * FROM service_catalog ORDER BY display_name, service_id"
     );
     return rows;
+  }
+
+  async listClassAliases() {
+    const { rows } = await this.pool.query(
+      "SELECT alias, canonical_class, enabled FROM class_aliases ORDER BY alias"
+    );
+    return rows;
+  }
+
+  async upsertClassAlias({ alias, canonicalClass, enabled = true }) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO class_aliases (alias, canonical_class, enabled)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (alias) DO UPDATE SET
+         canonical_class = EXCLUDED.canonical_class,
+         enabled = EXCLUDED.enabled,
+         updated_at = CURRENT_TIMESTAMP
+       RETURNING alias, canonical_class, enabled`,
+      [alias, canonicalClass, enabled]
+    );
+    return rows[0];
   }
 
   async upsertServiceCatalog(service) {
