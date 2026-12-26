@@ -156,10 +156,15 @@ export function createBackendApp({
           )
         )
     );
-    const services = catalog.map((service) => {
+    const services = catalog
+      .filter((service) => !["truck_entry", "truck_exit"].includes(service.service_id))
+      .map((service) => {
       const inferenceAvailable = deployedInferenceClasses.has(service.inference_class);
       return {
         ...service,
+        display_name: service.service_id === "vehicle_access"
+          ? "Truck Entry & Exit"
+          : service.display_name,
         monthly_price_inr: service.monthly_price_paise / 100,
         inference_available: inferenceAvailable,
         available_for_new: Boolean(service.enabled_for_new && inferenceAvailable),
@@ -173,13 +178,32 @@ export function createBackendApp({
     };
   }
 
+  async function canonicalizeClasses(classes) {
+    const [aliases, catalog] = await Promise.all([
+      store.listClassAliases(),
+      store.listServiceCatalog(),
+    ]);
+    const catalogIds = new Set(catalog.map((service) => service.service_id));
+    const aliasMap = new Map(
+      aliases.filter((item) => item.enabled !== false).map((item) =>
+        [item.alias, item.canonical_class]
+      )
+    );
+    return normalizeClassList((classes || []).map((item) => {
+      const raw = String(item).trim().toLowerCase();
+      return catalogIds.has(raw)
+        ? raw
+        : (aliasMap.get(raw) || raw);
+    }));
+  }
+
   async function refreshContainerHealth(container) {
     try {
       const response = await fetch(`${container.base_url.replace(/\/$/, "")}/health`, {
         signal: AbortSignal.timeout(4000),
       });
       const health = response.ok ? await response.json() : {};
-      const reportedClasses = normalizeClassList(health.inference_classes);
+      const reportedClasses = await canonicalizeClasses(health.inference_classes);
       const healthy =
         response.ok &&
         health.status === "ok" &&
@@ -952,7 +976,7 @@ export function createBackendApp({
       if (!/^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$/.test(String(mac_address || ""))) {
         return res.status(400).json({ error: "A valid device MAC address is required" });
       }
-      const normalizedClasses = normalizeClassList(requested_classes);
+      const normalizedClasses = await canonicalizeClasses(requested_classes);
       const catalog = await store.listServiceCatalog();
       if (normalizedClasses.some((cls) => !catalog.some((service) => service.service_id === cls))) {
         return res.status(400).json({ error: "One or more requested classes are unsupported" });
@@ -1001,8 +1025,9 @@ export function createBackendApp({
       if (!/^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$/.test(String(mac_address || ""))) {
         return res.status(400).json({ error: "A valid device MAC address is required" });
       }
+      const canonicalRequestedClasses = await canonicalizeClasses(requested_classes);
       const plan = calculatePlanPricing(
-        requested_classes,
+        canonicalRequestedClasses,
         camera_count,
         await store.listServiceCatalog()
       );
@@ -1081,7 +1106,7 @@ export function createBackendApp({
         }),
       ]);
       let current = currentStatus;
-      const requestedClasses = normalizeClassList(selected_classes);
+      const requestedClasses = await canonicalizeClasses(selected_classes);
       const snapshotForCurrent = Array.isArray(current.price_snapshot) && current.price_snapshot.length
         ? current.price_snapshot
         : DEFAULT_SERVICE_CATALOG.filter((service) =>
@@ -1125,7 +1150,7 @@ export function createBackendApp({
             : service;
         });
       }
-      const pricing = calculatePlanPricing(selected_classes, camera_count, quoteCatalog);
+      const pricing = calculatePlanPricing(requestedClasses, camera_count, quoteCatalog);
       if (!pricing.selected_classes.length) {
         return res.status(400).json({ error: "Select at least one detection class" });
       }
@@ -1868,6 +1893,27 @@ authorizeButton.addEventListener("click",()=>{
     return res.json({ services });
   });
 
+  app.get("/api/admin/class-aliases", requireAuth, requireAdmin, async (_req, res) => {
+    return res.json({ aliases: await store.listClassAliases() });
+  });
+
+  app.put("/api/admin/class-aliases/:alias", requireAuth, requireAdmin, async (req, res) => {
+    const alias = String(req.params.alias || "").trim().toLowerCase();
+    const canonicalClass = String(req.body?.canonical_class || "").trim().toLowerCase();
+    if (!/^[a-z][a-z0-9_]{0,99}$/.test(alias) ||
+        !/^[a-z][a-z0-9_]{0,99}$/.test(canonicalClass) ||
+        typeof req.body?.enabled !== "boolean") {
+      return res.status(400).json({ error: "Provide a valid alias, canonical class, and enabled flag" });
+    }
+    return res.json({
+      alias: await store.upsertClassAlias({
+        alias,
+        canonicalClass,
+        enabled: req.body.enabled,
+      }),
+    });
+  });
+
   app.post("/api/admin/services", requireAuth, requireAdmin, async (req, res) => {
     const serviceId = String(req.body?.service_id || "").trim().toLowerCase();
     const displayName = String(req.body?.display_name || "").trim();
@@ -1941,7 +1987,7 @@ authorizeButton.addEventListener("click",()=>{
 
   app.post("/api/admin/cloud-containers", requireAuth, requireAdmin, async (req, res) => {
     const { container_id, name, base_url, camera_capacity } = req.body || {};
-    const supportedClasses = normalizeClassList(req.body?.supported_classes);
+    const supportedClasses = await canonicalizeClasses(req.body?.supported_classes);
     const knownInferenceClasses = new Set(
       (await store.listServiceCatalog()).map((service) => service.inference_class)
     );
@@ -1993,7 +2039,7 @@ authorizeButton.addEventListener("click",()=>{
       return res.status(400).json({ error: "base_url must be a valid HTTP(S) URL" });
     }
     const capacity = Number(req.body?.camera_capacity);
-    const supportedClasses = normalizeClassList(req.body?.supported_classes);
+    const supportedClasses = await canonicalizeClasses(req.body?.supported_classes);
     if (
       !String(req.body?.name || "").trim() ||
       !["http:", "https:"].includes(target.protocol) ||
@@ -2142,6 +2188,10 @@ authorizeButton.addEventListener("click",()=>{
     }
     const synced = await store.syncCameras({ userId: user_id, macAddress: mac_address, cameras });
     return res.json({ synced });
+  });
+
+  app.get("/api/internal/class-mappings", requireInternalSecret, async (_req, res) => {
+    return res.json({ aliases: await store.listClassAliases() });
   });
 
   app.post("/api/internal/events", requireInternalSecret, async (req, res) => {
