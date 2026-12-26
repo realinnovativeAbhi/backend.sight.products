@@ -42,6 +42,15 @@ export class InMemoryStore {
     this.serviceCatalog = new Map(
       DEFAULT_SERVICE_CATALOG.map((service) => [service.service_id, { ...service }])
     );
+    this.classAliases = new Map([
+      ["truck_entry", { canonical_class: "vehicle_access", enabled: true }],
+      ["truck_exit", { canonical_class: "vehicle_access", enabled: true }],
+      ["vehicle_entry", { canonical_class: "vehicle_access", enabled: true }],
+      ["vehicle_exit", { canonical_class: "vehicle_access", enabled: true }],
+      ["grenade", { canonical_class: "granade", enabled: true }],
+      ["person", { canonical_class: "crowd", enabled: true }],
+      ["face_recognition", { canonical_class: "intrusion", enabled: true }],
+    ]);
     this.cloudContainers = new Map();
     this.cloudAssignments = new Map();
     this.cloudCapacityReservations = new Map();
@@ -296,6 +305,19 @@ export class InMemoryStore {
 
   async listServiceCatalog() {
     return [...this.serviceCatalog.values()].map((service) => ({ ...service }));
+  }
+
+  async listClassAliases() {
+    return [...this.classAliases.entries()].map(([alias, mapping]) => ({
+      alias,
+      canonical_class: mapping.canonical_class,
+      enabled: mapping.enabled,
+    }));
+  }
+
+  async upsertClassAlias({ alias, canonicalClass, enabled = true }) {
+    this.classAliases.set(alias, { canonical_class: canonicalClass, enabled });
+    return { alias, canonical_class: canonicalClass, enabled };
   }
 
   async upsertServiceCatalog(service) {
