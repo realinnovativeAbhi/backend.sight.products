@@ -8,8 +8,6 @@ export const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 const INITIAL_CLASS_PRICING_INR = {
   vehicle_access: 499,
-  truck_entry: 299,
-  truck_exit: 299,
   intrusion: 499,
   person: 199,
   face_recognition: 399,
@@ -28,9 +26,11 @@ const INITIAL_CLASS_PRICING_INR = {
 };
 
 const SERVICE_INFERENCE_CLASSES = {
-  truck_entry: "vehicle_access",
-  truck_exit: "vehicle_access",
   person: "crowd",
+};
+
+const SERVICE_DISPLAY_NAMES = {
+  vehicle_access: "Truck Entry & Exit",
 };
 
 function formatServiceName(serviceId) {
@@ -43,7 +43,7 @@ function formatServiceName(serviceId) {
 export const DEFAULT_SERVICE_CATALOG = Object.entries(INITIAL_CLASS_PRICING_INR).map(
   ([serviceId, monthlyInr]) => ({
     service_id: serviceId,
-    display_name: formatServiceName(serviceId),
+    display_name: SERVICE_DISPLAY_NAMES[serviceId] || formatServiceName(serviceId),
     inference_class: SERVICE_INFERENCE_CLASSES[serviceId] || serviceId,
     monthly_price_paise: monthlyInr * 100,
     currency: "INR",
